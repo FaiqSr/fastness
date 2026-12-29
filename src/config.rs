@@ -4,6 +4,33 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+}
+
+impl ProviderConfig {
+    pub fn resolved_api_key(&self) -> String {
+        if !self.api_key.trim().is_empty() {
+            return self.api_key.clone();
+        }
+        if let Some(env_name) = &self.api_key_env {
+            if let Ok(v) = std::env::var(env_name) {
+                if !v.trim().is_empty() {
+                    return v;
+                }
+            }
+        }
+        String::new()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelProfile {
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
@@ -43,6 +70,8 @@ pub struct Config {
     pub model: String,
     #[serde(default)]
     pub active_profile: Option<String>,
+    #[serde(default)]
+    pub active_provider: Option<String>,
     #[serde(default = "default_max_context")]
     pub max_context_tokens: usize,
     #[serde(default = "default_compact_ratio")]
@@ -74,6 +103,8 @@ pub struct Config {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, ModelProfile>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
 }
@@ -113,6 +144,7 @@ impl Default for Config {
             api_key: String::new(),
             model: default_model(),
             active_profile: None,
+            active_provider: None,
             max_context_tokens: default_max_context(),
             compact_threshold_ratio: default_compact_ratio(),
             lazy_unload_turns: default_lazy_unload_turns(),
@@ -128,6 +160,7 @@ impl Default for Config {
             max_tokens: None,
             reasoning_effort: None,
             profiles: BTreeMap::new(),
+            providers: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
         }
     }
@@ -204,7 +237,10 @@ impl Config {
             }
         }
 
-        // Apply active profile if configured
+        // Apply active provider / profile if configured
+        if let Some(prov_name) = cfg.active_provider.clone() {
+            let _ = cfg.apply_provider(&prov_name);
+        }
         if let Some(prof_name) = cfg.active_profile.clone() {
             let _ = cfg.apply_profile(&prof_name);
         }
@@ -218,6 +254,27 @@ impl Config {
         }
 
         Ok(cfg)
+    }
+
+    pub fn apply_provider(&mut self, name: &str) -> Result<()> {
+        let prov = self
+            .providers
+            .get(name)
+            .cloned()
+            .with_context(|| format!("unknown provider '{name}'"))?;
+        self.base_url = prov.base_url.trim_end_matches('/').to_string();
+        let key = prov.resolved_api_key();
+        if !key.is_empty() || self.base_url.contains("localhost") || self.base_url.contains("127.0.0.1") {
+            self.api_key = key;
+        }
+        if let Some(m) = prov.default_model {
+            if !m.trim().is_empty() {
+                self.model = m;
+            }
+        }
+        self.active_provider = Some(name.to_string());
+        self.active_profile = None;
+        Ok(())
     }
 
     pub fn apply_profile(&mut self, name: &str) -> Result<()> {

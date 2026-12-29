@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, ProviderConfig};
 use crate::context::{
     build_system_prompt, compute_token_breakdown, detect_project_rules_pointer, short_preview,
     spill_or_truncate,
@@ -14,8 +14,8 @@ use crate::tools::fs_extra::{edit_file, search_files};
 use crate::tools::web::{web_fetch, web_search};
 use crate::tools::ToolRegistry;
 use crate::types::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, Message, Role, ToolCardStatus,
-    UiCommand, UsageStats,
+    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, Message, ProviderSummary, Role,
+    ToolCardStatus, UiCommand, UsageStats,
 };
 use crate::undo::UndoStack;
 use anyhow::Result;
@@ -40,6 +40,7 @@ pub struct AgentRuntime {
     pub usage: UsageStats,
     pub turn_number: usize,
     pub auto_mode: bool,
+    pub plan_mode: bool,
     pub session_allowed: HashSet<String>,
     pub pending_steer: VecDeque<String>,
     pub last_prompt_tokens: Option<usize>,
@@ -78,6 +79,7 @@ impl AgentRuntime {
             usage: UsageStats::default(),
             turn_number: 0,
             auto_mode,
+            plan_mode: false,
             session_allowed: HashSet::new(),
             pending_steer: VecDeque::new(),
             last_prompt_tokens: None,
@@ -131,13 +133,24 @@ impl AgentRuntime {
                 UiCommand::SlashCommand(raw) => {
                     self.handle_slash(&raw).await;
                 }
+                UiCommand::TogglePlanMode => {
+                    self.plan_mode = !self.plan_mode;
+                    let _ = self.tx.send(AgentEvent::PlanModeChanged(self.plan_mode));
+                }
                 UiCommand::LoadSession(id) => match SessionStore::open_existing(&id) {
                     Ok((store, msgs)) => {
+                        let restored_cwd = store.cwd.clone().filter(|p| p.is_dir());
+                        if let Some(ref new_cwd) = restored_cwd {
+                            self.cwd = new_cwd.clone();
+                            self.skills = discover_skills(&self.cwd);
+                            self.rules_pointer = detect_project_rules_pointer(&self.cwd);
+                        }
                         self.session = store;
                         self.history = msgs.clone();
                         self.last_prompt_tokens = None;
                         let _ = self.tx.send(AgentEvent::SessionLoaded {
                             session_id: self.session.id.clone(),
+                            cwd: restored_cwd.map(|p| p.to_string_lossy().to_string()),
                             messages: msgs,
                         });
                         self.emit_context_update();
@@ -176,6 +189,107 @@ impl AgentRuntime {
                         let _ = self.tx.send(AgentEvent::SystemNotice(
                             "No artifacts yet for this session. Use /plan <task> first.".into(),
                         ));
+                    }
+                }
+                UiCommand::ListProviders => {
+                    self.emit_providers_loaded();
+                }
+                UiCommand::SelectProvider(name) => {
+                    match self.cfg.apply_provider(&name) {
+                        Ok(()) => {
+                            let _ = self.cfg.save_to(&Config::default_config_path());
+                            let _ = self.tx.send(AgentEvent::ModelChanged {
+                                model: self.cfg.model.clone(),
+                                profile: Some(name.clone()),
+                                base_url: self.cfg.base_url.clone(),
+                            });
+                            self.emit_providers_loaded();
+                            self.spawn_fetch_models(
+                                name,
+                                self.cfg.base_url.clone(),
+                                self.cfg.api_key.clone(),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = self.tx.send(AgentEvent::Error(e.to_string()));
+                        }
+                    }
+                }
+                UiCommand::FetchModels {
+                    provider,
+                    base_url,
+                    api_key,
+                } => {
+                    let resolved_key = if !api_key.trim().is_empty() {
+                        api_key
+                    } else if let Some(p) = self.cfg.providers.get(&provider) {
+                        p.resolved_api_key()
+                    } else if base_url.trim_end_matches('/') == self.cfg.base_url.trim_end_matches('/') {
+                        self.cfg.api_key.clone()
+                    } else {
+                        String::new()
+                    };
+                    self.spawn_fetch_models(provider, base_url, resolved_key);
+                }
+                UiCommand::AddProvider {
+                    name,
+                    base_url,
+                    api_key,
+                    api_key_env,
+                } => {
+                    let clean_name = name.trim().to_string();
+                    let clean_url = base_url.trim().trim_end_matches('/').to_string();
+                    if clean_name.is_empty() || clean_url.is_empty() {
+                        let _ = self
+                            .tx
+                            .send(AgentEvent::Error("Provider name and base URL are required.".into()));
+                    } else {
+                        self.cfg.providers.insert(
+                            clean_name.clone(),
+                            ProviderConfig {
+                                base_url: clean_url.clone(),
+                                api_key: api_key.trim().to_string(),
+                                api_key_env: api_key_env
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty()),
+                                default_model: None,
+                            },
+                        );
+                        let _ = self.cfg.apply_provider(&clean_name);
+                        let _ = self.cfg.save_to(&Config::default_config_path());
+                        let _ = self.tx.send(AgentEvent::ModelChanged {
+                            model: self.cfg.model.clone(),
+                            profile: Some(clean_name.clone()),
+                            base_url: self.cfg.base_url.clone(),
+                        });
+                        self.emit_providers_loaded();
+                        self.spawn_fetch_models(
+                            clean_name,
+                            self.cfg.base_url.clone(),
+                            self.cfg.api_key.clone(),
+                        );
+                    }
+                }
+                UiCommand::SelectModel { provider, model } => {
+                    let clean_model = model.trim().to_string();
+                    if !clean_model.is_empty() {
+                        if let Some(ref pname) = provider {
+                            if let Some(p) = self.cfg.providers.get_mut(pname) {
+                                p.default_model = Some(clean_model.clone());
+                            }
+                            let _ = self.cfg.apply_provider(pname);
+                        }
+                        self.cfg.model = clean_model.clone();
+                        let _ = self.cfg.save_to(&Config::default_config_path());
+                        let _ = self.tx.send(AgentEvent::ModelChanged {
+                            model: self.cfg.model.clone(),
+                            profile: self.cfg.active_provider.clone().or(self.cfg.active_profile.clone()),
+                            base_url: self.cfg.base_url.clone(),
+                        });
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Model set to {} ({})",
+                            self.cfg.model, self.cfg.base_url
+                        )));
                     }
                 }
                 UiCommand::UpdateConfig {
@@ -250,6 +364,51 @@ impl AgentRuntime {
         }
 
         self.browser.shutdown().await;
+    }
+
+    fn emit_providers_loaded(&self) {
+        let providers: Vec<ProviderSummary> = self
+            .cfg
+            .providers
+            .iter()
+            .map(|(name, p)| ProviderSummary {
+                name: name.clone(),
+                base_url: p.base_url.clone(),
+                has_key: !p.resolved_api_key().is_empty(),
+                default_model: p.default_model.clone(),
+            })
+            .collect();
+        let _ = self.tx.send(AgentEvent::ProvidersLoaded {
+            active: self.cfg.active_provider.clone(),
+            providers,
+            current_base_url: self.cfg.base_url.clone(),
+            current_model: self.cfg.model.clone(),
+        });
+    }
+
+    fn spawn_fetch_models(&self, provider: String, base_url: String, api_key: String) {
+        let llm = self.llm.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            match llm.fetch_models(&base_url, &api_key).await {
+                Ok(models) => {
+                    let _ = tx.send(AgentEvent::ModelsFetched {
+                        provider,
+                        base_url,
+                        models,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AgentEvent::ModelsFetched {
+                        provider,
+                        base_url,
+                        models: Vec::new(),
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+        });
     }
 
     fn emit_context_update(&self) {
@@ -331,21 +490,43 @@ impl AgentRuntime {
         for _step in 0..max_steps {
             let idx = self.registry.lazy_index_line(&self.skills);
             let sys_prompt = build_system_prompt(&idx, self.rules_pointer.as_deref());
+            // Keep system prompt static so switching PLAN <-> BUILD does not invalidate prompt cache.
+            let plan_msgs;
+            let outgoing: &[Message] = if self.plan_mode {
+                let plan_dir = Config::artifacts_dir().join(&self.session.id);
+                let mut m = self.history.clone();
+                m.push(Message::user(format!(
+                    "[PLAN mode active: read-only. Do NOT modify project files or run mutating commands; if asked, say you are in Plan mode and Shift+Tab switches to Build. You MAY save plan markdown via write_file to: {}/plan.md]",
+                    plan_dir.display()
+                )));
+                plan_msgs = m;
+                &plan_msgs
+            } else {
+                &self.history
+            };
             let active_tools = self.registry.active_schemas();
 
+            let stream_started = std::time::Instant::now();
             let tx_text = self.tx.clone();
             let tx_reason = self.tx.clone();
+            let tx_tool = self.tx.clone();
             let stream_res = {
                 let stream_fut = self.llm.stream_chat(
                     &self.cfg,
                     &sys_prompt,
-                    &self.history,
+                    outgoing,
                     &active_tools,
                     move |delta| {
                         let _ = tx_text.send(AgentEvent::StreamDelta(delta.to_string()));
                     },
                     move |rdelta| {
                         let _ = tx_reason.send(AgentEvent::ReasoningDelta(rdelta.to_string()));
+                    },
+                    move |name, args_len| {
+                        let _ = tx_tool.send(AgentEvent::ToolCallGenerating {
+                            name: name.to_string(),
+                            args_len,
+                        });
                     },
                 );
                 tokio::pin!(stream_fut);
@@ -372,6 +553,7 @@ impl AgentRuntime {
             };
 
             // Update token usage & cost
+            let stream_elapsed_ms = stream_started.elapsed().as_millis() as u64;
             if let (Some(pt), Some(ct)) = (stream_res.prompt_tokens, stream_res.completion_tokens) {
                 let cached = stream_res.cached_tokens.unwrap_or(0);
                 self.last_prompt_tokens = Some(pt as usize);
@@ -400,10 +582,23 @@ impl AgentRuntime {
             let _ = self.tx.send(AgentEvent::AssistantMessageComplete {
                 content: stream_res.content,
                 reasoning: stream_res.reasoning,
+                prompt_tokens: stream_res.prompt_tokens,
+                completion_tokens: stream_res.completion_tokens,
+                cached_tokens: stream_res.cached_tokens,
+                elapsed_ms: stream_elapsed_ms,
             });
             self.emit_context_update();
 
             if stream_res.tool_calls.is_empty() {
+                // Auto-generate a concise session title on the first completed chat turn
+                if self.session.title.is_none() {
+                    if let Ok(title) = self.llm.generate_title(&self.cfg, &raw_text).await {
+                        if !title.is_empty() {
+                            let _ = self.session.set_title(title.clone(), &self.history);
+                            let _ = self.tx.send(AgentEvent::SessionTitleUpdated(title));
+                        }
+                    }
+                }
                 // If user steered while the model finished answering, continue immediately with that message!
                 self.drain_steer_commands();
                 if let Some(steer_msg) = self.pop_and_record_steer() {
@@ -544,6 +739,26 @@ impl AgentRuntime {
                 .and_then(|v| v.as_str())
                 .map(|p| crate::tools::resolve_path(&self.cwd, p).starts_with(Config::artifacts_dir()))
                 .unwrap_or(false);
+
+        // Hard-block any mutating action while in PLAN mode (artifacts dir still allowed)
+        if self.plan_mode {
+            let blocked_by_plan = (name == "write_file" && !is_artifact_write)
+                || name == "edit_file"
+                || (name == "shell" && !is_readonly_shell);
+            if blocked_by_plan {
+                let msg = if name == "write_file" {
+                    let plan_dir = Config::artifacts_dir().join(&self.session.id);
+                    format!(
+                        "Blocked: currently in PLAN mode (read-only). Only writing plan files under {}/ (e.g. {}/plan.md) is allowed. Tell the user in their language that you are still in Plan mode and cannot modify project files; they can press Shift+Tab to switch to Build mode.",
+                        plan_dir.display(),
+                        plan_dir.display()
+                    )
+                } else {
+                    "Blocked: currently in PLAN mode (read-only). Tell the user in their language that you are still in Plan mode and cannot modify anything; they can press Shift+Tab to switch to Build mode.".to_string()
+                };
+                return (ToolCardStatus::Denied, msg, None);
+            }
+        }
 
         let needs_prompt = danger_reason.is_some()
             || (!self.auto_mode
@@ -799,10 +1014,13 @@ Commands:
   /undo            Revert last write_file / edit_file
   /compact         Summarize old turns & unload lazy tools
   /auto            Toggle ASK / AUTO mode
-  /model <name>    Switch model name
+  /model [name]    Pick model (auto-fetch /models) or switch directly
+  /provider        Choose/add provider & fetch /models
   /profile <name>  Switch named config profile
   /mcp             Show MCP server statuses
-  /clear           Start a fresh session
+  /sessions        Pick a previous session to resume
+  /resume [id]     Resume session (`latest` or ID, or open picker)
+  /new / /clear    Start a fresh session
   !<cmd>           Quick shell escape (0 LLM tokens)
   @<path>          Attach file context with Tab autocomplete";
                 let _ = self.tx.send(AgentEvent::SystemNotice(help.into()));
@@ -810,10 +1028,6 @@ Commands:
             "/auto" => {
                 self.auto_mode = !self.auto_mode;
                 let _ = self.tx.send(AgentEvent::AutoModeChanged(self.auto_mode));
-                let label = if self.auto_mode { "AUTO" } else { "ASK" };
-                let _ = self
-                    .tx
-                    .send(AgentEvent::SystemNotice(format!("Mode switched to {label}")));
             }
             "/undo" => match self.undo.undo_last() {
                 Ok(Some(msg)) => {
@@ -982,13 +1196,27 @@ Commands:
                     let _ = self.tx.send(AgentEvent::SystemNotice(lines.join("\n")));
                 }
             }
+            "/provider" | "/providers" => {
+                self.emit_providers_loaded();
+                let prov_name = self
+                    .cfg
+                    .active_provider
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string());
+                self.spawn_fetch_models(
+                    prov_name,
+                    self.cfg.base_url.clone(),
+                    self.cfg.api_key.clone(),
+                );
+            }
             "/model" => {
                 if let Some(m) = arg.first() {
                     self.cfg.model = (*m).to_string();
                     self.cfg.active_profile = None;
+                    let _ = self.cfg.save_to(&Config::default_config_path());
                     let _ = self.tx.send(AgentEvent::ModelChanged {
                         model: self.cfg.model.clone(),
-                        profile: None,
+                        profile: self.cfg.active_provider.clone(),
                         base_url: self.cfg.base_url.clone(),
                     });
                     let _ = self.tx.send(AgentEvent::SystemNotice(format!(
@@ -996,10 +1224,17 @@ Commands:
                         self.cfg.model
                     )));
                 } else {
-                    let _ = self.tx.send(AgentEvent::SystemNotice(format!(
-                        "Current model: {} ({})",
-                        self.cfg.model, self.cfg.base_url
-                    )));
+                    self.emit_providers_loaded();
+                    let prov_name = self
+                        .cfg
+                        .active_provider
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string());
+                    self.spawn_fetch_models(
+                        prov_name,
+                        self.cfg.base_url.clone(),
+                        self.cfg.api_key.clone(),
+                    );
                 }
             }
             "/profile" => {
@@ -1053,17 +1288,42 @@ Commands:
                     let _ = self.tx.send(AgentEvent::SystemNotice(lines.join("\n")));
                 }
             }
-            "/clear" => {
+            "/clear" | "/new" => {
                 self.history.clear();
                 self.last_prompt_tokens = None;
                 self.registry.unload_all_lazy();
-                if let Ok(store) = SessionStore::new_session() {
+                if let Ok(store) = SessionStore::new_session_in(Some(self.cwd.clone())) {
                     self.session = store;
                 }
                 let _ = self.tx.send(AgentEvent::SessionCleared {
                     session_id: self.session.id.clone(),
                 });
                 self.emit_context_update();
+            }
+            "/resume" => {
+                let target = arg.first().copied().unwrap_or("latest");
+                match SessionStore::open_existing(target) {
+                    Ok((store, msgs)) => {
+                        let restored_cwd = store.cwd.clone().filter(|p| p.is_dir());
+                        if let Some(ref new_cwd) = restored_cwd {
+                            self.cwd = new_cwd.clone();
+                            self.skills = discover_skills(&self.cwd);
+                            self.rules_pointer = detect_project_rules_pointer(&self.cwd);
+                        }
+                        self.session = store;
+                        self.history = msgs.clone();
+                        self.last_prompt_tokens = None;
+                        let _ = self.tx.send(AgentEvent::SessionLoaded {
+                            session_id: self.session.id.clone(),
+                            cwd: restored_cwd.map(|p| p.to_string_lossy().to_string()),
+                            messages: msgs,
+                        });
+                        self.emit_context_update();
+                    }
+                    Err(e) => {
+                        let _ = self.tx.send(AgentEvent::Error(e.to_string()));
+                    }
+                }
             }
             _ => {
                 if let Some(skill_name) = cmd.strip_prefix('/') {

@@ -129,8 +129,8 @@ fn is_safe_segment(seg: &str) -> bool {
     let rest = &parts[1..];
 
     match first {
-        // Basic read-only inspection commands
-        "ls" | "ll" | "pwd" | "whoami" | "id" | "hostname" | "uname" | "date" | "cal"
+        // Basic read-only inspection commands (+ `cd` for chained read-only inspection)
+        "cd" | "ls" | "ll" | "pwd" | "whoami" | "id" | "hostname" | "uname" | "date" | "cal"
         | "env" | "printenv" | "echo" | "printf" | "which" | "whereis" | "type" | "file"
         | "stat" | "du" | "df" | "free" | "uptime" | "wc" | "head" | "tail" | "cat"
         | "nl" | "bat" | "tree" | "grep" | "rg" | "egrep" | "fgrep" | "cut" | "sort"
@@ -142,19 +142,38 @@ fn is_safe_segment(seg: &str) -> bool {
             .iter()
             .any(|a| matches!(*a, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")),
 
-        // `git` read-only subcommands
-        "git" => match rest.first().copied() {
-            Some("status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "describe" | "shortlog" | "blame") => true,
-            Some("branch") => !rest[1..]
-                .iter()
-                .any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C")),
-            Some("tag") => !rest[1..].iter().any(|a| matches!(*a, "-d" | "-a" | "-s")),
-            Some("remote") => rest.get(1).copied() == Some("-v") || rest.len() == 1,
-            Some("config") => rest[1..]
-                .iter()
-                .any(|a| matches!(*a, "--list" | "-l" | "--get" | "--get-all" | "--get-regexp")),
-            _ => false,
-        },
+        // `git` read-only subcommands (skip leading `-C <dir>`, `--no-pager`, `-c k=v`)
+        "git" => {
+            let mut gi = 0usize;
+            while gi < rest.len() {
+                match rest[gi] {
+                    "-C" | "-c" | "--git-dir" | "--work-tree" => gi += 2,
+                    "--no-pager" | "-P" => gi += 1,
+                    _ => break,
+                }
+            }
+            let sub = rest.get(gi).copied();
+            let sub_rest = if gi + 1 <= rest.len() {
+                &rest[gi + 1..]
+            } else {
+                &[]
+            };
+            match sub {
+                Some(
+                    "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "describe"
+                    | "shortlog" | "blame",
+                ) => true,
+                Some("branch") => !sub_rest
+                    .iter()
+                    .any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C")),
+                Some("tag") => !sub_rest.iter().any(|a| matches!(*a, "-d" | "-a" | "-s")),
+                Some("remote") => sub_rest.first().copied() == Some("-v") || sub_rest.is_empty(),
+                Some("config") => sub_rest
+                    .iter()
+                    .any(|a| matches!(*a, "--list" | "-l" | "--get" | "--get-all" | "--get-regexp")),
+                _ => false,
+            }
+        }
 
         // `gh` read-only commands
         "gh" => match (rest.first().copied(), rest.get(1).copied()) {
@@ -165,13 +184,58 @@ fn is_safe_segment(seg: &str) -> bool {
             _ => false,
         },
 
-        // `cargo` / `rustc` / runtime version checks
-        "rustc" | "node" | "npm" | "python3" | "python" | "go" => rest
+        // Read-only lint / typecheck commands
+        "tsc" => rest.iter().any(|a| *a == "--noEmit"),
+        "eslint" => !rest.iter().any(|a| *a == "--fix"),
+        "npm" => {
+            if rest
+                .first()
+                .copied()
+                .map(|a| matches!(a, "--version" | "-V" | "-v" | "version"))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            let mut ni = 0usize;
+            while ni < rest.len() {
+                if rest[ni] == "--prefix" {
+                    ni += 2;
+                } else {
+                    break;
+                }
+            }
+            matches!(
+                (rest.get(ni).copied(), rest.get(ni + 1).copied()),
+                (Some("run"), Some("lint" | "typecheck" | "check"))
+                    | (Some("ls" | "list" | "audit"), _)
+            )
+        }
+        "npx" => {
+            let mut ni = 0usize;
+            while ni < rest.len() {
+                if rest[ni] == "--prefix" {
+                    ni += 2;
+                } else {
+                    break;
+                }
+            }
+            match rest.get(ni).copied() {
+                Some("tsc") => rest[ni + 1..].iter().any(|a| *a == "--noEmit"),
+                Some("eslint") => !rest[ni + 1..].iter().any(|a| *a == "--fix"),
+                _ => false,
+            }
+        }
+
+        // `cargo` / `rustc` / runtime version & check commands
+        "rustc" | "node" | "python3" | "python" | "go" => rest
             .first()
             .copied()
             .map(|a| matches!(a, "--version" | "-V" | "-v" | "version"))
             .unwrap_or(false),
-        "cargo" => matches!(rest.first().copied(), Some("--version" | "-V" | "metadata")),
+        "cargo" => matches!(
+            rest.first().copied(),
+            Some("--version" | "-V" | "metadata" | "check" | "clippy")
+        ),
 
         _ => false,
     }
@@ -205,12 +269,18 @@ mod tests {
         assert!(is_safe_readonly_command("whoami; git config --global --list 2>/dev/null"));
         assert!(is_safe_readonly_command("find . -maxdepth 2 -type f"));
         assert!(is_safe_readonly_command("gh api user --jq '.login'"));
+        assert!(is_safe_readonly_command("git -C projek log --oneline -5"));
+        assert!(is_safe_readonly_command("cd projek && git status -s"));
+        assert!(is_safe_readonly_command("npm --prefix projek run lint"));
+        assert!(is_safe_readonly_command("npx --prefix projek tsc --noEmit"));
+        assert!(is_safe_readonly_command("cargo check"));
 
         assert!(!is_safe_readonly_command("rm foo.txt"));
         assert!(!is_safe_readonly_command("ls > out.txt"));
         assert!(!is_safe_readonly_command("echo $(rm -rf /)"));
         assert!(!is_safe_readonly_command("find . -delete"));
         assert!(!is_safe_readonly_command("git branch -D feature"));
-        assert!(!is_safe_readonly_command("cargo test"));
+        assert!(!is_safe_readonly_command("npm install foo"));
+        assert!(!is_safe_readonly_command("eslint --fix src/"));
     }
 }

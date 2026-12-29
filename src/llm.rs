@@ -30,7 +30,53 @@ impl LlmClient {
         Self { http }
     }
 
-    pub async fn stream_chat<F, G>(
+    /// Fetch available model IDs from an OpenAI-compatible `{base_url}/models` endpoint.
+    pub async fn fetch_models(&self, base_url: &str, api_key: &str) -> Result<Vec<String>> {
+        let base = base_url.trim_end_matches('/');
+        let url = format!("{base}/models");
+        let mut req = self.http.get(&url).timeout(Duration::from_secs(12));
+        if !api_key.trim().is_empty() {
+            req = req.bearer_auth(api_key.trim());
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("failed requesting {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!("HTTP {status}: {}", text.chars().take(200).collect::<String>());
+        }
+        let v: Value = serde_json::from_str(&text)
+            .with_context(|| format!("invalid JSON from {url}"))?;
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
+                    if !id.trim().is_empty() {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+        } else if let Some(arr) = v.get("models").and_then(|d| d.as_array()) {
+            for item in arr {
+                if let Some(id) = item
+                    .get("id")
+                    .or_else(|| item.get("name"))
+                    .and_then(|x| x.as_str())
+                {
+                    if !id.trim().is_empty() {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    pub async fn stream_chat<F, G, H>(
         &self,
         cfg: &Config,
         system_prompt: &str,
@@ -38,10 +84,12 @@ impl LlmClient {
         active_tools: &[ToolSchema],
         mut on_text_delta: F,
         mut on_reasoning_delta: G,
+        mut on_tool_delta: H,
     ) -> Result<StreamTurnResult>
     where
         F: FnMut(&str),
         G: FnMut(&str),
+        H: FnMut(&str, usize),
     {
         let mut messages = Vec::with_capacity(history.len() + 1);
         messages.push(json!({
@@ -214,6 +262,9 @@ impl LlmClient {
                                 entry.2.push_str(args);
                             }
                         }
+                        if !entry.1.is_empty() {
+                            on_tool_delta(&entry.1, entry.2.len());
+                        }
                     }
                 }
             }
@@ -260,6 +311,48 @@ impl LlmClient {
         }
 
         Ok(result)
+    }
+
+    pub async fn generate_title(&self, cfg: &Config, first_user_msg: &str) -> Result<String> {
+        let prompt: String = first_user_msg.chars().take(400).collect();
+        let body = json!({
+            "model": cfg.model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Generate a very short 3-5 word title for this chat in the same language as the user. Output only the title, no quotes, no punctuation at the end."
+                },
+                {
+                    "role": "user",
+                    "content": prompt
+                }
+            ],
+            "max_tokens": 24,
+            "stream": false
+        });
+        let endpoint = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+        let mut req = self.http.post(&endpoint).json(&body);
+        if !cfg.api_key.trim().is_empty() {
+            req = req.bearer_auth(cfg.api_key.trim());
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("title generation failed: {}", resp.status());
+        }
+        let val: Value = resp.json().await?;
+        let raw = val["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim_end_matches('.')
+            .to_string();
+        let clean: String = raw.chars().take(48).collect();
+        Ok(clean)
     }
 
     pub async fn summarize(&self, cfg: &Config, transcript: &str) -> Result<String> {

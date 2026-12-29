@@ -5,15 +5,16 @@ use crate::config::Config;
 use crate::session::{SessionInfo, SessionStore};
 use crate::tools::fs_extra::list_workspace_files;
 use crate::types::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, McpServerStatus, Message, Role,
-    SkillSummary, TokenBreakdown, ToolCard, ToolCardStatus, ToolListItem, UiCommand, UsageStats,
+    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, McpServerStatus, Message,
+    ProviderSummary, Role, SkillSummary, TokenBreakdown, ToolCard, ToolCardStatus, ToolListItem,
+    UiCommand, UsageStats,
 };
 use crate::ui::markdown::render_markdown;
 use crate::ui::theme::Theme;
 use anyhow::Result;
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -27,11 +28,80 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+const PROVIDER_PRESETS: &[(&str, &str, &str)] = &[
+    ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    ("openai", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    ("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
+    ("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    (
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "GEMINI_API_KEY",
+    ),
+    ("ollama", "http://localhost:11434/v1", ""),
+    ("lmstudio", "http://localhost:1234/v1", ""),
+    ("custom", "", ""),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProviderTab {
+    Providers,
+    Models,
+    AddForm,
+}
+
+#[derive(Debug, Clone)]
+struct ProviderModalState {
+    tab: ProviderTab,
+    active_provider: Option<String>,
+    providers: Vec<ProviderSummary>,
+    current_base_url: String,
+    current_model: String,
+    prov_idx: usize,
+    models_provider: String,
+    models_base_url: String,
+    models: Vec<String>,
+    models_loading: bool,
+    models_error: Option<String>,
+    model_filter: String,
+    model_idx: usize,
+    preset_idx: usize,
+    add_field: usize,
+    add_name: String,
+    add_base_url: String,
+    add_api_key: String,
+    add_api_key_env: String,
+}
+
+impl ProviderModalState {
+    fn filtered_models(&self) -> Vec<&str> {
+        let q = self.model_filter.trim().to_lowercase();
+        if q.is_empty() {
+            self.models.iter().map(|s| s.as_str()).collect()
+        } else {
+            self.models
+                .iter()
+                .filter(|m| m.to_lowercase().contains(&q))
+                .map(|s| s.as_str())
+                .collect()
+        }
+    }
+
+    fn apply_preset(&mut self) {
+        let (name, url, env) = PROVIDER_PRESETS[self.preset_idx % PROVIDER_PRESETS.len()];
+        if name != "custom" {
+            self.add_name = name.to_string();
+            self.add_base_url = url.to_string();
+            self.add_api_key_env = env.to_string();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum ChatItem {
@@ -66,14 +136,17 @@ const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
     ("/undo", "Revert last write_file / edit_file", false),
     ("/compact", "Summarize history & unload lazy tools", false),
     ("/auto", "Toggle ASK / AUTO mode", false),
-    ("/model", "Switch model name", true),
+    ("/model", "Pick model (auto-fetch /models) or pass name", false),
+    ("/provider", "Choose/add provider & fetch /models", false),
     ("/profile", "Switch named config profile", true),
     ("/settings", "Model settings (effort, temp, top_p, max_tokens)", false),
     ("/mcp", "Show MCP server statuses", false),
     ("/sessions", "Pick a previous session to resume", false),
+    ("/resume", "Resume latest session (or pass ID)", false),
     ("/inspector", "Toggle right Inspector panel", false),
     ("/think", "Expand / collapse reasoning blocks", false),
-    ("/clear", "Start a fresh session", false),
+    ("/new", "Start a fresh session", false),
+    ("/clear", "Clear chat & start a fresh session", false),
     ("/quit", "Exit fastness", false),
 ];
 
@@ -130,10 +203,15 @@ pub struct App {
     pub base_url: String,
     pub max_context_tokens: usize,
     pub session_id: String,
+    pub session_title: Option<String>,
     pub auto_mode: bool,
+    pub plan_mode: bool,
     pub show_inspector: bool,
     pub expand_thinking: bool,
     pub expand_tools: bool,
+    expanded_cards: HashSet<String>,
+    card_hitboxes: Vec<(usize, usize, String)>, // (visual_start, visual_end, card_id)
+    chat_rect: Rect,
     pub busy: bool,
     pub spinner_tick: usize,
     cursor_tick: usize,
@@ -145,6 +223,7 @@ pub struct App {
     cached_width: usize,
     stream_buf: String,
     reasoning_buf: String,
+    generating_tool: Option<(String, usize)>,
     scroll_offset: u16,
     max_scroll: u16,
     auto_scroll: bool,
@@ -176,6 +255,7 @@ pub struct App {
     setup: Option<SetupState>,
     settings_saved: SettingsState,
     settings_modal: Option<SettingsState>,
+    provider_modal: Option<ProviderModalState>,
     sessions_picker: Option<(Vec<SessionInfo>, usize)>,
     queue_modal: Option<usize>,
     artifacts: Vec<(String, String)>, // (title, full_path)
@@ -232,10 +312,15 @@ impl App {
             base_url: cfg.base_url.clone(),
             max_context_tokens: cfg.max_context_tokens,
             session_id,
+            session_title: None,
             auto_mode,
+            plan_mode: false,
             show_inspector: true,
             expand_thinking: true,
             expand_tools: false,
+            expanded_cards: HashSet::new(),
+            card_hitboxes: Vec::new(),
+            chat_rect: Rect::default(),
             busy: false,
             spinner_tick: 0,
             cursor_tick: 0,
@@ -246,6 +331,7 @@ impl App {
             cached_width: 0,
             stream_buf: String::new(),
             reasoning_buf: String::new(),
+            generating_tool: None,
             scroll_offset: 0,
             max_scroll: 0,
             auto_scroll: true,
@@ -268,6 +354,7 @@ impl App {
             setup,
             settings_saved: SettingsState::from_config(cfg),
             settings_modal: None,
+            provider_modal: None,
             sessions_picker: None,
             queue_modal: None,
             artifacts: Vec::new(),
@@ -334,17 +421,88 @@ impl App {
                         }
                         Event::Mouse(mouse) => match mouse.kind {
                             MouseEventKind::ScrollUp => {
-                                self.auto_scroll = false;
-                                self.scroll_offset = self.scroll_offset.saturating_sub(3);
+                                if let Some((_list, idx)) = self.sessions_picker.as_mut() {
+                                    *idx = idx.saturating_sub(1);
+                                } else if let Some(pm) = self.provider_modal.as_mut() {
+                                    match pm.tab {
+                                        ProviderTab::Providers => pm.prov_idx = pm.prov_idx.saturating_sub(1),
+                                        ProviderTab::Models => pm.model_idx = pm.model_idx.saturating_sub(1),
+                                        ProviderTab::AddForm => {}
+                                    }
+                                } else {
+                                    self.auto_scroll = false;
+                                    self.scroll_offset = self.scroll_offset.saturating_sub(3);
+                                }
                                 needs_redraw = true;
                             }
                             MouseEventKind::ScrollDown => {
-                                self.scroll_offset =
-                                    self.scroll_offset.saturating_add(3).min(self.max_scroll);
-                                if self.scroll_offset >= self.max_scroll {
-                                    self.auto_scroll = true;
+                                if let Some((list, idx)) = self.sessions_picker.as_mut() {
+                                    if *idx + 1 < list.len() {
+                                        *idx += 1;
+                                    }
+                                } else if let Some(pm) = self.provider_modal.as_mut() {
+                                    match pm.tab {
+                                        ProviderTab::Providers => {
+                                            let max_i = pm.providers.len(); // +1 for "+ Add provider"
+                                            if pm.prov_idx < max_i {
+                                                pm.prov_idx += 1;
+                                            }
+                                        }
+                                        ProviderTab::Models => {
+                                            let len = pm.filtered_models().len();
+                                            if pm.model_idx + 1 < len {
+                                                pm.model_idx += 1;
+                                            }
+                                        }
+                                        ProviderTab::AddForm => {}
+                                    }
+                                } else {
+                                    self.scroll_offset =
+                                        self.scroll_offset.saturating_add(3).min(self.max_scroll);
+                                    if self.scroll_offset >= self.max_scroll {
+                                        self.auto_scroll = true;
+                                    }
                                 }
                                 needs_redraw = true;
+                            }
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                // Click top-right area of header bar to toggle sidebar
+                                if mouse.row == 0 && mouse.column >= self.chat_rect.x + self.chat_rect.width.saturating_sub(14) {
+                                    self.show_inspector = !self.show_inspector;
+                                    needs_redraw = true;
+                                    continue;
+                                }
+                                let r = self.chat_rect;
+                                if mouse.column >= r.x
+                                    && mouse.column < r.x + r.width
+                                    && mouse.row > r.y
+                                    && mouse.row < r.y + r.height.saturating_sub(1)
+                                {
+                                    let rel_y = (mouse.row - r.y - 1) as usize;
+                                    let target_row = self.scroll_offset as usize + rel_y;
+                                    if let Some((_, _, cid)) = self
+                                        .card_hitboxes
+                                        .iter()
+                                        .find(|(s, e, _)| target_row >= *s && target_row < *e)
+                                        .cloned()
+                                    {
+                                        if !self.expanded_cards.remove(&cid) {
+                                            self.expanded_cards.insert(cid.clone());
+                                        }
+                                        // Invalidate only that card's cached lines
+                                        if let Some((idx, _)) = self
+                                            .items
+                                            .iter()
+                                            .enumerate()
+                                            .find(|(_, it)| matches!(it, ChatItem::Tool(c) if c.id == cid))
+                                        {
+                                            if let Some(slot) = self.cached_lines.get_mut(idx) {
+                                                *slot = None;
+                                            }
+                                        }
+                                        needs_redraw = true;
+                                    }
+                                }
                             }
                             _ => {}
                         },
@@ -382,6 +540,7 @@ impl App {
                 self.busy = true;
                 self.stream_buf.clear();
                 self.reasoning_buf.clear();
+                self.generating_tool = None;
                 self.auto_scroll = true;
             }
             AgentEvent::StreamDelta(d) => {
@@ -390,11 +549,41 @@ impl App {
             AgentEvent::ReasoningDelta(d) => {
                 self.reasoning_buf.push_str(&d);
             }
-            AgentEvent::AssistantMessageComplete { content, reasoning } => {
+            AgentEvent::ToolCallGenerating { name, args_len } => {
+                self.generating_tool = Some((name, args_len));
+            }
+            AgentEvent::AssistantMessageComplete {
+                content,
+                reasoning,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                elapsed_ms,
+            } => {
                 self.stream_buf.clear();
                 self.reasoning_buf.clear();
+                self.generating_tool = None;
                 if !content.is_empty() || reasoning.is_some() {
                     self.items.push(ChatItem::Assistant { content, reasoning });
+                }
+                if let (Some(pt), Some(ct)) = (prompt_tokens, completion_tokens) {
+                    let cached = cached_tokens.unwrap_or(0);
+                    let cache_part = if cached > 0 {
+                        format!(" (cache {})", format_k(cached as usize))
+                    } else {
+                        String::new()
+                    };
+                    let tps_part = if elapsed_ms > 0 && ct > 0 {
+                        let tps = ct as f64 / (elapsed_ms as f64 / 1000.0);
+                        format!(" · {tps:.1} t/s")
+                    } else {
+                        String::new()
+                    };
+                    self.items.push(ChatItem::Notice(format!(
+                        "↳ tokens: {} in{cache_part} · {} out{tps_part}",
+                        format_k(pt as usize),
+                        format_k(ct as usize),
+                    )));
                 }
             }
             AgentEvent::ToolStarted {
@@ -477,6 +666,7 @@ impl App {
                 self.busy = false;
                 self.stream_buf.clear();
                 self.reasoning_buf.clear();
+                self.generating_tool = None;
                 if let Some(next) = self.queued_prompts.pop_front() {
                     self.items.push(ChatItem::User(next.clone()));
                     self.auto_scroll = true;
@@ -485,6 +675,9 @@ impl App {
             }
             AgentEvent::AutoModeChanged(v) => {
                 self.auto_mode = v;
+            }
+            AgentEvent::PlanModeChanged(v) => {
+                self.plan_mode = v;
             }
             AgentEvent::ModelChanged {
                 model,
@@ -495,12 +688,80 @@ impl App {
                 self.profile = profile;
                 self.base_url = base_url;
             }
+            AgentEvent::ProvidersLoaded {
+                active,
+                providers,
+                current_base_url,
+                current_model,
+            } => {
+                let prov_name = active.clone().unwrap_or_else(|| "default".to_string());
+                if let Some(pm) = self.provider_modal.as_mut() {
+                    pm.active_provider = active;
+                    pm.providers = providers;
+                    pm.current_base_url = current_base_url;
+                    pm.current_model = current_model;
+                    pm.models_provider = prov_name;
+                    pm.models_base_url = self.base_url.clone();
+                    pm.models_loading = true;
+                    pm.models_error = None;
+                } else {
+                    let selected = active
+                        .as_ref()
+                        .and_then(|a| providers.iter().position(|p| &p.name == a))
+                        .unwrap_or(0);
+                    self.provider_modal = Some(ProviderModalState {
+                        tab: ProviderTab::Providers,
+                        active_provider: active,
+                        providers,
+                        current_base_url: current_base_url.clone(),
+                        current_model,
+                        prov_idx: selected,
+                        models_provider: prov_name,
+                        models_base_url: current_base_url,
+                        models: Vec::new(),
+                        models_loading: true,
+                        models_error: None,
+                        model_filter: String::new(),
+                        model_idx: 0,
+                        preset_idx: 0,
+                        add_field: 0,
+                        add_name: "openrouter".to_string(),
+                        add_base_url: "https://openrouter.ai/api/v1".to_string(),
+                        add_api_key: String::new(),
+                        add_api_key_env: "OPENROUTER_API_KEY".to_string(),
+                    });
+                }
+            }
+            AgentEvent::ModelsFetched {
+                provider,
+                base_url,
+                models,
+                error,
+            } => {
+                if let Some(pm) = self.provider_modal.as_mut() {
+                    pm.models_provider = provider;
+                    pm.models_base_url = base_url;
+                    pm.models_loading = false;
+                    pm.models_error = error;
+                    pm.models = models;
+                    pm.model_idx = pm
+                        .models
+                        .iter()
+                        .position(|m| m == &pm.current_model)
+                        .unwrap_or(0);
+                }
+            }
             AgentEvent::SessionLoaded {
                 session_id,
+                cwd,
                 messages,
             } => {
                 self.session_id = session_id;
+                if let Some(ref new_cwd) = cwd {
+                    self.cwd = PathBuf::from(new_cwd);
+                }
                 self.items.clear();
+                self.cached_lines.clear();
                 for m in messages {
                     match m.role {
                         Role::User => self.items.push(ChatItem::User(m.content)),
@@ -515,14 +776,35 @@ impl App {
                         _ => {}
                     }
                 }
-                self.items
-                    .push(ChatItem::Notice(format!("Resumed session {}", self.session_id)));
+                let cwd_note = match cwd {
+                    Some(c) => format!(" (cwd: {c})"),
+                    None => String::new(),
+                };
+                self.items.push(ChatItem::Notice(format!(
+                    "Resumed session {}{cwd_note}",
+                    self.session_id
+                )));
             }
             AgentEvent::SessionCleared { session_id } => {
                 self.session_id = session_id;
+                self.session_title = None;
                 self.items.clear();
+                self.cached_lines.clear();
+                self.expanded_cards.clear();
+                self.card_hitboxes.clear();
+                self.artifacts.clear();
+                self.queued_prompts.clear();
+                self.stream_buf.clear();
+                self.reasoning_buf.clear();
+                self.generating_tool = None;
+                self.scroll_offset = 0;
+                self.max_scroll = 0;
+                self.auto_scroll = true;
                 self.items
                     .push(ChatItem::Notice(format!("Started fresh session {}", self.session_id)));
+            }
+            AgentEvent::SessionTitleUpdated(title) => {
+                self.session_title = Some(title);
             }
             AgentEvent::ShellEscapeOutput {
                 command,
@@ -543,6 +825,12 @@ impl App {
         // Global quit
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return;
+        }
+
+        // Toggle right Inspector sidebar (Ctrl+B, standard shortcut alongside Tab & /inspector)
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
+            self.show_inspector = !self.show_inspector;
             return;
         }
 
@@ -590,6 +878,12 @@ impl App {
         // 1b. /settings overlay
         if self.settings_modal.is_some() {
             self.handle_settings_key(key);
+            return;
+        }
+
+        // 1c. /provider / /model overlay
+        if self.provider_modal.is_some() {
+            self.handle_provider_key(key);
             return;
         }
 
@@ -744,6 +1038,9 @@ impl App {
         }
 
         match key.code {
+            KeyCode::BackTab => {
+                let _ = self.cmd_tx.send(UiCommand::TogglePlanMode);
+            }
             KeyCode::Esc => {
                 if self.busy {
                     let _ = self.cmd_tx.send(UiCommand::CancelTurn);
@@ -1162,6 +1459,10 @@ impl App {
                 let pick = (*idx).min(self.artifacts.len() - 1);
                 let (title, path) = self.artifacts[pick].clone();
                 self.artifact_modal = None;
+                if self.plan_mode {
+                    self.plan_mode = false;
+                    let _ = self.cmd_tx.send(UiCommand::TogglePlanMode);
+                }
                 let msg = format!("Plan approved ({title} at {path}). Proceed with implementation.");
                 self.items.push(ChatItem::User(format!("Approved plan: {title}")));
                 let _ = self.cmd_tx.send(UiCommand::SendPrompt(msg));
@@ -1209,6 +1510,10 @@ impl App {
                     .map(|(_, p)| p.clone())
                     .unwrap_or_default();
                 self.artifact_viewer = None;
+                if self.plan_mode {
+                    self.plan_mode = false;
+                    let _ = self.cmd_tx.send(UiCommand::TogglePlanMode);
+                }
                 let msg = format!(
                     "Plan approved ({title_owned} at {path}). Proceed with implementation."
                 );
@@ -1281,6 +1586,206 @@ impl App {
                 self.queue_modal = None;
             }
             _ => {}
+        }
+    }
+
+    fn handle_provider_key(&mut self, key: KeyEvent) {
+        let Some(pm) = self.provider_modal.as_mut() else {
+            return;
+        };
+        match pm.tab {
+            ProviderTab::Providers => {
+                let total_rows = pm.providers.len() + 1; // last row = "+ Add provider"
+                match key.code {
+                    KeyCode::Esc => {
+                        self.provider_modal = None;
+                    }
+                    KeyCode::Tab | KeyCode::Right => {
+                        pm.tab = ProviderTab::Models;
+                    }
+                    KeyCode::Up => {
+                        pm.prov_idx = pm.prov_idx.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if pm.prov_idx + 1 < total_rows {
+                            pm.prov_idx += 1;
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        pm.tab = ProviderTab::AddForm;
+                        pm.add_field = 0;
+                    }
+                    KeyCode::Enter => {
+                        if pm.prov_idx == pm.providers.len() {
+                            pm.tab = ProviderTab::AddForm;
+                            pm.add_field = 0;
+                        } else if let Some(p) = pm.providers.get(pm.prov_idx).cloned() {
+                            pm.models.clear();
+                            pm.models_loading = true;
+                            pm.models_error = None;
+                            pm.model_filter.clear();
+                            pm.model_idx = 0;
+                            pm.models_provider = p.name.clone();
+                            pm.models_base_url = p.base_url.clone();
+                            pm.tab = ProviderTab::Models;
+                            let _ = self.cmd_tx.send(UiCommand::SelectProvider(p.name));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ProviderTab::Models => match key.code {
+                KeyCode::Esc => {
+                    self.provider_modal = None;
+                }
+                KeyCode::Tab | KeyCode::Left => {
+                    pm.tab = ProviderTab::Providers;
+                }
+                KeyCode::Up => {
+                    pm.model_idx = pm.model_idx.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    let len = pm.filtered_models().len();
+                    if pm.model_idx + 1 < len {
+                        pm.model_idx += 1;
+                    }
+                }
+                KeyCode::Char('r') if pm.model_filter.is_empty() => {
+                    pm.models_loading = true;
+                    pm.models_error = None;
+                    let _ = self.cmd_tx.send(UiCommand::FetchModels {
+                        provider: pm.models_provider.clone(),
+                        base_url: pm.models_base_url.clone(),
+                        api_key: String::new(),
+                    });
+                }
+                KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    pm.models_loading = true;
+                    pm.models_error = None;
+                    let _ = self.cmd_tx.send(UiCommand::FetchModels {
+                        provider: pm.models_provider.clone(),
+                        base_url: pm.models_base_url.clone(),
+                        api_key: String::new(),
+                    });
+                }
+                KeyCode::Backspace => {
+                    pm.model_filter.pop();
+                    pm.model_idx = 0;
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    pm.model_filter.push(c);
+                    pm.model_idx = 0;
+                }
+                KeyCode::Enter => {
+                    let filtered = pm.filtered_models();
+                    let chosen = filtered
+                        .get(pm.model_idx)
+                        .map(|s| (*s).to_string())
+                        .or_else(|| {
+                            let f = pm.model_filter.trim();
+                            if f.is_empty() {
+                                None
+                            } else {
+                                Some(f.to_string())
+                            }
+                        });
+                    if let Some(model) = chosen {
+                        let provider = if pm.active_provider.is_some()
+                            || pm.providers.iter().any(|p| p.name == pm.models_provider)
+                        {
+                            Some(pm.models_provider.clone())
+                        } else {
+                            None
+                        };
+                        self.provider_modal = None;
+                        let _ = self
+                            .cmd_tx
+                            .send(UiCommand::SelectModel { provider, model });
+                    }
+                }
+                _ => {}
+            },
+            ProviderTab::AddForm => match key.code {
+                KeyCode::Esc => {
+                    pm.tab = ProviderTab::Providers;
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    pm.add_field = (pm.add_field + 1) % 5;
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    pm.add_field = (pm.add_field + 4) % 5;
+                }
+                KeyCode::Left if pm.add_field == 0 => {
+                    pm.preset_idx =
+                        (pm.preset_idx + PROVIDER_PRESETS.len() - 1) % PROVIDER_PRESETS.len();
+                    pm.apply_preset();
+                }
+                KeyCode::Right if pm.add_field == 0 => {
+                    pm.preset_idx = (pm.preset_idx + 1) % PROVIDER_PRESETS.len();
+                    pm.apply_preset();
+                }
+                KeyCode::Backspace => match pm.add_field {
+                    1 => {
+                        pm.add_name.pop();
+                    }
+                    2 => {
+                        pm.add_base_url.pop();
+                    }
+                    3 => {
+                        pm.add_api_key.pop();
+                    }
+                    4 => {
+                        pm.add_api_key_env.pop();
+                    }
+                    _ => {}
+                },
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    match pm.add_field {
+                        1 => pm.add_name.push(c),
+                        2 => pm.add_base_url.push(c),
+                        3 => pm.add_api_key.push(c),
+                        4 => pm.add_api_key_env.push(c),
+                        _ => {}
+                    }
+                }
+                KeyCode::Enter => {
+                    let name = pm.add_name.trim().to_string();
+                    let base_url = pm.add_base_url.trim().to_string();
+                    if !name.is_empty() && !base_url.is_empty() {
+                        let api_key = pm.add_api_key.trim().to_string();
+                        let api_key_env = {
+                            let e = pm.add_api_key_env.trim();
+                            if e.is_empty() {
+                                None
+                            } else {
+                                Some(e.to_string())
+                            }
+                        };
+                        pm.models.clear();
+                        pm.models_loading = true;
+                        pm.models_error = None;
+                        pm.model_filter.clear();
+                        pm.model_idx = 0;
+                        pm.models_provider = name.clone();
+                        pm.models_base_url = base_url.clone();
+                        pm.add_api_key.clear();
+                        pm.tab = ProviderTab::Models;
+                        let _ = self.cmd_tx.send(UiCommand::AddProvider {
+                            name,
+                            base_url,
+                            api_key,
+                            api_key_env,
+                        });
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -1479,7 +1984,7 @@ impl App {
             }
             return;
         }
-        if trimmed == "/sessions" {
+        if trimmed == "/sessions" || trimmed == "/resume" {
             match SessionStore::list_sessions() {
                 Ok(list) if !list.is_empty() => {
                     self.sessions_picker = Some((list, 0));
@@ -1536,14 +2041,14 @@ impl App {
             0
         };
 
+        let input_height = self.input_box_height(area);
         let outer = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(6),
                 Constraint::Length(approval_height),
-                Constraint::Length(4),
-                Constraint::Length(1),
+                Constraint::Length(input_height),
             ])
             .split(area);
 
@@ -1570,7 +2075,6 @@ impl App {
         }
 
         self.render_input(f, outer[3]);
-        self.render_footer(f, outer[4]);
 
         // Autocomplete / live /use <skill> / live slash popup
         if !self.completions.is_empty() {
@@ -1586,6 +2090,8 @@ impl App {
             self.render_setup_modal(f, area);
         } else if self.settings_modal.is_some() {
             self.render_settings_modal(f, area);
+        } else if self.provider_modal.is_some() {
+            self.render_provider_modal(f, area);
         } else if self.artifact_viewer.is_some() {
             self.render_artifact_viewer(f, area);
         } else if self.artifact_modal.is_some() {
@@ -1603,6 +2109,11 @@ impl App {
             Span::styled(" AUTO ", Style::default().fg(Color::Black).bg(Theme::WARN).add_modifier(Modifier::BOLD))
         } else {
             Span::styled(" ASK ", Style::default().fg(Color::Black).bg(Theme::OK).add_modifier(Modifier::BOLD))
+        };
+        let phase_badge = if self.plan_mode {
+            Span::styled(" PLAN ", Style::default().fg(Color::Black).bg(Theme::REASONING).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled(" BUILD ", Style::default().fg(Color::Black).bg(Theme::ACCENT).add_modifier(Modifier::BOLD))
         };
         let model_label = match &self.profile {
             Some(p) => format!("{p} ({})", self.model),
@@ -1625,20 +2136,31 @@ impl App {
             String::new()
         };
 
+        let session_label = match &self.session_title {
+            Some(t) if !t.is_empty() => format!("{} ({t})", self.session_id),
+            _ => self.session_id.clone(),
+        };
+        let sidebar_btn = if self.show_inspector {
+            Span::styled(" [▶ hide]", Theme::accent_bold())
+        } else {
+            Span::styled(" [◀ info]", Theme::accent_bold())
+        };
         let line = Line::from(vec![
             Span::styled(" fastness", Style::default().fg(Theme::ACCENT).add_modifier(Modifier::BOLD)),
             busy_span,
             Span::styled(format!("│ {model_label} │ "), Theme::muted()),
             mode_badge,
+            Span::raw(" "),
+            phase_badge,
             Span::styled(
                 format!(
-                    " │ init: ~{init_tok} tok │ ctx: {}/{}k{cost_str} │ #{}",
+                    " │ init: ~{init_tok} tok │ ctx: {}/{}k{cost_str} │ #{session_label} │",
                     format_k(total_tok),
                     self.max_context_tokens / 1000,
-                    self.session_id
                 ),
                 Theme::muted(),
             ),
+            sidebar_btn,
         ]);
 
         let bar = Paragraph::new(line).style(Style::default().bg(Theme::BG_BAR));
@@ -1646,6 +2168,7 @@ impl App {
     }
 
     fn render_chat(&mut self, f: &mut Frame, area: Rect) {
+        self.chat_rect = area;
         let inner_width = area.width.saturating_sub(2).max(1) as usize;
         let inner_height = area.height.saturating_sub(2) as usize;
 
@@ -1761,109 +2284,157 @@ impl App {
                             String::new()
                         };
 
-                        let box_w = inner_width.saturating_sub(4).max(24);
-                        let content_w = box_w.saturating_sub(4); // "│ " + " │"
-                        let bstyle = Style::default().fg(Theme::BORDER).bg(Theme::BG_CARD);
-
-                        let header_text = format!(" {icon} {tool_label} [{status_label}{elapsed}] ");
-                        let header_len = header_text.chars().count();
-                        let fill = box_w.saturating_sub(header_len + 3);
-                        item_lines.push(Line::from(vec![
-                            Span::raw("  "),
-                            Span::styled("╭─", bstyle),
-                            Span::styled(
-                                format!(" {icon} {tool_label} "),
-                                Style::default()
-                                    .fg(color)
-                                    .bg(Theme::BG_CARD)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!("[{status_label}{elapsed}] "),
-                                Style::default().fg(Theme::TEXT_MUTED).bg(Theme::BG_CARD),
-                            ),
-                            Span::styled(format!("{}╮", "─".repeat(fill)), bstyle),
-                        ]));
-
-                        let push_box_row = |target: &mut Vec<Line<'static>>, text: &str, style: Style| {
-                            let clipped: String = if text.chars().count() > content_w {
-                                let mut s: String = text.chars().take(content_w.saturating_sub(1)).collect();
-                                s.push('…');
-                                s
+                        let card_expanded =
+                            self.expand_tools || self.expanded_cards.contains(&card.id);
+                        if card.name == "read_file" && !card_expanded {
+                            let bytes = card.full_output.len();
+                            let lines_cnt = card.full_output.lines().count();
+                            let meta = if lines_cnt > 0 {
+                                format!(" [{status_label}{elapsed} · {lines_cnt} lines / {bytes}B — click]")
                             } else {
-                                text.to_string()
+                                format!(" [{status_label}{elapsed}]")
                             };
-                            let pad = content_w.saturating_sub(clipped.chars().count());
-                            let row_style = if style.bg.is_none() {
-                                style.bg(Theme::BG_CARD)
-                            } else {
-                                style
-                            };
-                            let pad_style = Style::default().bg(row_style.bg.unwrap_or(Theme::BG_CARD));
-                            target.push(Line::from(vec![
-                                Span::raw("  "),
-                                Span::styled("│ ", bstyle),
-                                Span::styled(clipped, row_style),
-                                Span::styled(" ".repeat(pad), pad_style),
-                                Span::styled(" │", bstyle),
+                            item_lines.push(Line::from(vec![
+                                Span::styled("  ▸ ", Theme::muted()),
+                                Span::styled(
+                                    format!("{icon} Read "),
+                                    Style::default()
+                                        .fg(color)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(card.args_preview.clone(), Theme::text()),
+                                Span::styled(meta, Theme::muted()),
                             ]));
-                        };
-
-                        if !card.args_preview.is_empty() {
-                            push_box_row(
-                                &mut item_lines,
-                                &card.args_preview,
-                                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                            );
-                        }
-                        let display_output = if self.expand_tools && !card.full_output.is_empty() {
-                            card.full_output.as_str()
                         } else {
-                            card.output_preview.as_str()
-                        };
-                        if !display_output.is_empty() {
+                            let box_w = inner_width.saturating_sub(4).max(28);
+                            let content_w = box_w.saturating_sub(4); // "│ " (2) + " │" (2)
+                            let bstyle = Style::default().fg(Theme::BORDER).bg(Theme::BG_CARD);
+
+                            let click_hint = if card.name == "read_file" {
+                                " · click to collapse"
+                            } else {
+                                ""
+                            };
+                            let icon_part = format!(" {icon} {tool_label} ");
+                            let meta_part = format!("[{status_label}{elapsed}{click_hint}] ");
+                            let title_w = icon_part.chars().count() + meta_part.chars().count();
+                            // Total width = "╭─" (2) + title_w + fill + "╮" (1) == box_w
+                            let fill = box_w.saturating_sub(2 + title_w + 1);
                             item_lines.push(Line::from(vec![
                                 Span::raw("  "),
-                                Span::styled(format!("├{}┤", "─".repeat(box_w.saturating_sub(2))), bstyle),
+                                Span::styled("╭─", bstyle),
+                                Span::styled(
+                                    icon_part,
+                                    Style::default()
+                                        .fg(color)
+                                        .bg(Theme::BG_CARD)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    meta_part,
+                                    Style::default().fg(Theme::TEXT_MUTED).bg(Theme::BG_CARD),
+                                ),
+                                Span::styled(format!("{}╮", "─".repeat(fill)), bstyle),
                             ]));
-                            for ol in display_output.lines() {
-                                let (line_text, st) = if !self.expand_tools && ol.starts_with('…') {
-                                    (
-                                        format!("{ol} — Ctrl+O to expand"),
-                                        Style::default()
-                                            .fg(Theme::ACCENT)
-                                            .add_modifier(Modifier::ITALIC),
-                                    )
-                                } else if ol.starts_with('+') && !ol.starts_with("+++") {
-                                    (
-                                        ol.to_string(),
-                                        Style::default().fg(Theme::OK).bg(Color::Rgb(20, 42, 30)),
-                                    )
-                                } else if ol.starts_with('-') && !ol.starts_with("---") {
-                                    (
-                                        ol.to_string(),
-                                        Style::default().fg(Theme::DANGER).bg(Color::Rgb(46, 22, 26)),
-                                    )
-                                } else if ol.starts_with("@@") {
-                                    (ol.to_string(), Style::default().fg(Theme::ACCENT))
-                                } else {
-                                    (ol.to_string(), Theme::muted())
-                                };
-                                push_box_row(&mut item_lines, &line_text, st);
-                            }
-                        }
-                        if let Some(sp) = &card.spilled_path {
-                            push_box_row(
-                                &mut item_lines,
-                                &format!("full output saved: {sp}"),
-                                Style::default().fg(Theme::WARN),
-                            );
-                        }
 
-                        item_lines.push(Line::from(vec![
-                            Span::raw("  "),
-                            Span::styled(format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))), bstyle),
-                        ]));
+                            let push_box_row =
+                                |target: &mut Vec<Line<'static>>, text: &str, style: Style| {
+                                    let clipped: String = if text.chars().count() > content_w {
+                                        let mut s: String = text
+                                            .chars()
+                                            .take(content_w.saturating_sub(1))
+                                            .collect();
+                                        s.push('…');
+                                        s
+                                    } else {
+                                        text.to_string()
+                                    };
+                                    let pad = content_w.saturating_sub(clipped.chars().count());
+                                    let row_style = if style.bg.is_none() {
+                                        style.bg(Theme::BG_CARD)
+                                    } else {
+                                        style
+                                    };
+                                    let pad_style = Style::default()
+                                        .bg(row_style.bg.unwrap_or(Theme::BG_CARD));
+                                    target.push(Line::from(vec![
+                                        Span::raw("  "),
+                                        Span::styled("│ ", bstyle),
+                                        Span::styled(clipped, row_style),
+                                        Span::styled(" ".repeat(pad), pad_style),
+                                        Span::styled(" │", bstyle),
+                                    ]));
+                                };
+
+                            if !card.args_preview.is_empty() {
+                                push_box_row(
+                                    &mut item_lines,
+                                    &card.args_preview,
+                                    Style::default()
+                                        .fg(Color::White)
+                                        .add_modifier(Modifier::BOLD),
+                                );
+                            }
+                            let display_output = if card_expanded && !card.full_output.is_empty() {
+                                card.full_output.as_str()
+                            } else {
+                                card.output_preview.as_str()
+                            };
+                            if !display_output.is_empty() {
+                                item_lines.push(Line::from(vec![
+                                    Span::raw("  "),
+                                    Span::styled(
+                                        format!("├{}┤", "─".repeat(box_w.saturating_sub(2))),
+                                        bstyle,
+                                    ),
+                                ]));
+                                for ol in display_output.lines() {
+                                    let (line_text, st) =
+                                        if !card_expanded && ol.starts_with('…') {
+                                            (
+                                                format!("{ol} — Ctrl+O to expand"),
+                                                Style::default()
+                                                    .fg(Theme::ACCENT)
+                                                    .add_modifier(Modifier::ITALIC),
+                                            )
+                                        } else if ol.starts_with('+') && !ol.starts_with("+++") {
+                                            (
+                                                ol.to_string(),
+                                                Style::default()
+                                                    .fg(Theme::OK)
+                                                    .bg(Color::Rgb(20, 42, 30)),
+                                            )
+                                        } else if ol.starts_with('-') && !ol.starts_with("---") {
+                                            (
+                                                ol.to_string(),
+                                                Style::default()
+                                                    .fg(Theme::DANGER)
+                                                    .bg(Color::Rgb(46, 22, 26)),
+                                            )
+                                        } else if ol.starts_with("@@") {
+                                            (ol.to_string(), Style::default().fg(Theme::ACCENT))
+                                        } else {
+                                            (ol.to_string(), Theme::muted())
+                                        };
+                                    push_box_row(&mut item_lines, &line_text, st);
+                                }
+                            }
+                            if let Some(sp) = &card.spilled_path {
+                                push_box_row(
+                                    &mut item_lines,
+                                    &format!("full output saved: {sp}"),
+                                    Style::default().fg(Theme::WARN),
+                                );
+                            }
+
+                            item_lines.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(
+                                    format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+                                    bstyle,
+                                ),
+                            ]));
+                        }
                     }
                     ChatItem::ShellEscape {
                         command,
@@ -1927,6 +2498,13 @@ impl App {
                                     spans.push(Span::styled(format!("  {d}"), Theme::muted()));
                                 }
                                 item_lines.push(Line::from(spans));
+                            } else if ml.starts_with("↳ tokens:") {
+                                item_lines.push(Line::from(Span::styled(
+                                    format!("  {ml}"),
+                                    Style::default()
+                                        .fg(Theme::TEXT_MUTED)
+                                        .add_modifier(Modifier::ITALIC),
+                                )));
                             } else {
                                 item_lines.push(Line::from(Span::styled(
                                     format!("  · {ml}"),
@@ -1942,10 +2520,16 @@ impl App {
                         )));
                     }
                 }
-                let wrapped: Vec<Line<'static>> = item_lines
-                    .into_iter()
-                    .flat_map(|l| wrap_line_styled(l, inner_width))
-                    .collect();
+                let wrapped: Vec<Line<'static>> = if matches!(item, ChatItem::Tool(_)) {
+                    // Tool cards are already pre-sized to exact `inner_width` box borders —
+                    // never re-wrap them!
+                    item_lines
+                } else {
+                    item_lines
+                        .into_iter()
+                        .flat_map(|l| wrap_line_styled(l, inner_width))
+                        .collect()
+                };
                 self.cached_lines[i] = Some(wrapped);
             }
         }
@@ -1985,12 +2569,37 @@ impl App {
                 live_lines.extend(wrap_line_styled(l, inner_width));
             }
         }
+        if let Some((tname, bytes)) = &self.generating_tool {
+            let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let spin = spinner[self.spinner_tick % spinner.len()];
+            let size_label = if *bytes >= 1000 {
+                format!("{:.1}k bytes", *bytes as f64 / 1000.0)
+            } else {
+                format!("{bytes} bytes")
+            };
+            live_lines.push(Line::from(vec![
+                Span::styled(format!("  {spin} "), Theme::warn_bold()),
+                Span::styled(
+                    format!("generating tool call: {tname}"),
+                    Style::default()
+                        .fg(Theme::WARN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" ({size_label})…"), Theme::muted()),
+            ]));
+        }
 
-        // O(num_items) total height calculation — ZERO cloning of off-screen history!
+        // O(num_items) total height calculation + click hitbox table — ZERO cloning of off-screen history!
+        self.card_hitboxes.clear();
         let mut visual_lines = welcome_lines.len();
-        for cached in &self.cached_lines {
+        for (i, cached) in self.cached_lines.iter().enumerate() {
             if let Some(ls) = cached {
+                let start = visual_lines;
                 visual_lines += ls.len();
+                if let Some(ChatItem::Tool(card)) = self.items.get(i) {
+                    self.card_hitboxes
+                        .push((start, visual_lines, card.id.clone()));
+                }
             }
         }
         visual_lines += live_lines.len();
@@ -2171,6 +2780,14 @@ impl App {
         );
     }
 
+    fn input_box_height(&self, area: Rect) -> u16 {
+        let inner_w = area.width.saturating_sub(2).max(1) as usize;
+        let (lines, _) = wrap_input_lines(&self.input, self.cursor_pos, inner_w, "|");
+        let desired = (lines.len() as u16).saturating_add(2).max(4);
+        let max_h = (area.height / 3).max(4).min(10);
+        desired.min(max_h)
+    }
+
     fn render_input(&self, f: &mut Frame, area: Rect) {
         let border_style = if self.busy {
             Theme::border()
@@ -2193,77 +2810,32 @@ impl App {
             && self.ask_user.is_none()
             && self.setup.is_none()
             && self.settings_modal.is_none()
+            && self.provider_modal.is_none()
             && self.artifact_modal.is_none()
             && self.artifact_viewer.is_none()
             && self.queue_modal.is_none()
             && self.sessions_picker.is_none()
             && (self.cursor_tick / 6) % 2 == 0;
-        let pos = self.cursor_pos.min(self.input.len());
-        let before = &self.input[..pos];
-        let after = &self.input[pos..];
         let cursor_glyph = if show_cursor { "|" } else { " " };
-        let combined = format!("{before}{cursor_glyph}{after}");
-        let mut content: Vec<Line<'static>> = Vec::new();
-        let mut char_cursor = 0usize;
-        let marker_byte = pos;
-        for raw_line in combined.split('\n') {
-            let line_start = char_cursor;
-            let line_end = line_start + raw_line.len();
-            if marker_byte >= line_start && marker_byte <= line_end {
-                let rel = marker_byte - line_start;
-                let left = raw_line[..rel].to_string();
-                let glyph_end = rel + cursor_glyph.len();
-                let right = if glyph_end <= raw_line.len() {
-                    raw_line[glyph_end..].to_string()
-                } else {
-                    String::new()
-                };
-                let mut spans = Vec::new();
-                if !left.is_empty() {
-                    spans.push(Span::styled(left, Theme::text()));
-                }
-                spans.push(Span::styled(cursor_glyph.to_string(), Theme::accent_bold()));
-                if !right.is_empty() {
-                    spans.push(Span::styled(right, Theme::text()));
-                }
-                content.push(Line::from(spans));
-            } else {
-                content.push(Line::from(Span::styled(raw_line.to_string(), Theme::text())));
-            }
-            char_cursor = line_end + 1;
-        }
+        let inner_w = area.width.saturating_sub(2).max(1) as usize;
+        let inner_h = area.height.saturating_sub(2).max(1) as usize;
+        let (content, cursor_row) =
+            wrap_input_lines(&self.input, self.cursor_pos, inner_w, cursor_glyph);
+        let scroll_y = if cursor_row >= inner_h {
+            cursor_row + 1 - inner_h
+        } else {
+            0
+        };
         let p = Paragraph::new(content)
             .style(Theme::text())
+            .scroll((scroll_y as u16, 0))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(border_style)
                     .title(title),
-            )
-            .wrap(Wrap { trim: false });
+            );
         f.render_widget(p, area);
-    }
-
-    fn render_footer(&self, f: &mut Frame, area: Rect) {
-        let line = Line::from(vec![
-            Span::styled(" Enter", Theme::accent_bold()),
-            Span::styled(" send · ", Theme::muted()),
-            Span::styled("Shift+Enter", Theme::accent_bold()),
-            Span::styled(" newline · ", Theme::muted()),
-            Span::styled("Tab", Theme::accent_bold()),
-            Span::styled(" @complete/inspector · ", Theme::muted()),
-            Span::styled("Ctrl+O", Theme::accent_bold()),
-            Span::styled(" tools · ", Theme::muted()),
-            Span::styled("Ctrl+T", Theme::accent_bold()),
-            Span::styled(" thinking · ", Theme::muted()),
-            Span::styled("Ctrl+F", Theme::accent_bold()),
-            Span::styled(" force · ", Theme::muted()),
-            Span::styled("PgUp/Dn", Theme::accent_bold()),
-            Span::styled(" scroll · ", Theme::muted()),
-            Span::styled("Ctrl+C", Theme::accent_bold()),
-            Span::styled(" quit", Theme::muted()),
-        ]);
-        f.render_widget(Paragraph::new(line).style(Style::default().bg(Theme::BG_BAR)), area);
     }
 
     fn filtered_slash_commands(&self) -> Vec<(String, String, bool)> {
@@ -2539,11 +3111,219 @@ impl App {
         f.render_widget(panel, rect);
     }
 
+    fn render_provider_modal(&self, f: &mut Frame, area: Rect) {
+        let Some(pm) = &self.provider_modal else {
+            return;
+        };
+        let rect = area;
+        f.render_widget(Clear, rect);
+
+        let tab_label = |label: &str, active: bool| {
+            if active {
+                Span::styled(
+                    format!(" {label} "),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Theme::ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(format!(" {label} "), Theme::muted())
+            }
+        };
+
+        let header = Line::from(vec![
+            tab_label("Providers", pm.tab == ProviderTab::Providers),
+            Span::raw(" "),
+            tab_label("Models (/models)", pm.tab == ProviderTab::Models),
+            Span::raw(" "),
+            tab_label("+ Add", pm.tab == ProviderTab::AddForm),
+        ]);
+
+        let inner_h = rect.height.saturating_sub(6) as usize;
+        let mut lines: Vec<Line<'static>> = vec![header, Line::raw("")];
+
+        match pm.tab {
+            ProviderTab::Providers => {
+                if pm.providers.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            " Active: {}  ({})\n",
+                            pm.current_model, pm.current_base_url
+                        ),
+                        Theme::muted(),
+                    )));
+                }
+                for (i, p) in pm.providers.iter().enumerate() {
+                    let sel = i == pm.prov_idx;
+                    let is_active = pm.active_provider.as_deref() == Some(p.name.as_str());
+                    let key_tag = if p.has_key { "key" } else { "no-key" };
+                    let marker = if is_active { "●" } else { "○" };
+                    let style = if sel {
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(Color::Rgb(42, 46, 66))
+                            .add_modifier(Modifier::BOLD)
+                    } else if is_active {
+                        Theme::accent_bold()
+                    } else {
+                        Theme::text()
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!(" {marker} {:<14} [{key_tag:<6}]  {}", p.name, p.base_url),
+                        style,
+                    )));
+                }
+                let add_sel = pm.prov_idx == pm.providers.len();
+                lines.push(Line::from(Span::styled(
+                    " + Add provider (OpenRouter / OpenAI / DeepSeek / Groq / Gemini / Ollama / Custom)",
+                    if add_sel {
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(Color::Rgb(42, 46, 66))
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Theme::ACCENT)
+                    },
+                )));
+            }
+            ProviderTab::Models => {
+                let status = if pm.models_loading {
+                    format!(" Fetching {}/models…", pm.models_base_url)
+                } else if let Some(ref err) = pm.models_error {
+                    format!(" Error fetching /models: {err}")
+                } else {
+                    format!(
+                        " {} models from {}  |  filter: {}",
+                        pm.filtered_models().len(),
+                        pm.models_provider,
+                        if pm.model_filter.is_empty() {
+                            "(type to filter)"
+                        } else {
+                            pm.model_filter.as_str()
+                        }
+                    )
+                };
+                lines.push(Line::from(Span::styled(
+                    status,
+                    if pm.models_error.is_some() {
+                        Style::default().fg(Theme::DANGER)
+                    } else {
+                        Theme::muted()
+                    },
+                )));
+
+                let filtered = pm.filtered_models();
+                let list_h = inner_h.saturating_sub(1).max(3);
+                let scroll_start = if pm.model_idx >= list_h {
+                    pm.model_idx + 1 - list_h
+                } else {
+                    0
+                };
+                for (offset, m) in filtered
+                    .iter()
+                    .skip(scroll_start)
+                    .take(list_h)
+                    .enumerate()
+                {
+                    let real_i = scroll_start + offset;
+                    let sel = real_i == pm.model_idx;
+                    let is_cur = *m == pm.current_model;
+                    let prefix = if is_cur { "● " } else { "  " };
+                    let style = if sel {
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(Color::Rgb(42, 46, 66))
+                            .add_modifier(Modifier::BOLD)
+                    } else if is_cur {
+                        Theme::accent_bold()
+                    } else {
+                        Theme::text()
+                    };
+                    lines.push(Line::from(Span::styled(format!(" {prefix}{m}"), style)));
+                }
+                if !pm.models_loading && filtered.is_empty() {
+                    if !pm.model_filter.trim().is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            format!(" (press Enter to use custom model: {})", pm.model_filter.trim()),
+                            Style::default().fg(Theme::ACCENT),
+                        )));
+                    } else {
+                        lines.push(Line::from(Span::styled(
+                            " (no models returned — press r to retry or type a model name)",
+                            Theme::muted(),
+                        )));
+                    }
+                }
+            }
+            ProviderTab::AddForm => {
+                let (preset_name, _, _) = PROVIDER_PRESETS[pm.preset_idx % PROVIDER_PRESETS.len()];
+                let masked_key = "•".repeat(pm.add_api_key.chars().count());
+                let field_line = |idx: usize, label: &str, val: &str, hint: &str| {
+                    let active = pm.add_field == idx;
+                    let prefix = if active { "▸ " } else { "  " };
+                    let st = if active {
+                        Theme::accent_bold()
+                    } else {
+                        Theme::text()
+                    };
+                    Line::from(vec![
+                        Span::styled(format!("{prefix}{label:<12}: "), st),
+                        Span::styled(
+                            format!("{val:<36}"),
+                            if active {
+                                Style::default()
+                                    .fg(Color::White)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Theme::muted()
+                            },
+                        ),
+                        Span::styled(hint.to_string(), Theme::muted()),
+                    ])
+                };
+                lines.push(field_line(0, "Preset", preset_name, "←/→"));
+                lines.push(field_line(1, "Name", &pm.add_name, "e.g. groq"));
+                lines.push(field_line(2, "Base URL", &pm.add_base_url, "OpenAI /v1"));
+                lines.push(field_line(3, "API Key", &masked_key, "optional"));
+                lines.push(field_line(4, "API Key Env", &pm.add_api_key_env, "e.g. GROQ_API_KEY"));
+            }
+        }
+
+        let footer = match pm.tab {
+            ProviderTab::Providers => {
+                " [↑↓] Select  [Enter] Use & fetch /models  [a] Add  [Tab] Models  [Esc] Close"
+            }
+            ProviderTab::Models => {
+                " [type] Filter  [↑↓] Scroll  [Enter] Use model  [r] Re-fetch  [Tab] Providers  [Esc] Close"
+            }
+            ProviderTab::AddForm => {
+                " [↑↓/Tab] Field  [←→] Preset  [Enter] Save & fetch /models  [Esc] Back"
+            }
+        };
+
+        let mut body = lines;
+        while body.len() < rect.height.saturating_sub(3) as usize {
+            body.push(Line::raw(""));
+        }
+        body.push(Line::from(Span::styled(footer, Theme::accent_bold())));
+
+        f.render_widget(
+            Paragraph::new(body).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Theme::border_focus())
+                    .title(" Providers & Models "),
+            ),
+            rect,
+        );
+    }
+
     fn render_settings_modal(&self, f: &mut Frame, area: Rect) {
         let Some(state) = &self.settings_modal else {
             return;
         };
-        let rect = centered_rect(area, 68.min(area.width.saturating_sub(4)), 14);
+        let rect = area;
         f.render_widget(Clear, rect);
 
         let display_val = |v: &str| {
@@ -2751,9 +3531,7 @@ impl App {
         let Some((title, content, scroll)) = &self.artifact_viewer else {
             return;
         };
-        let w = (area.width * 88 / 100).max(50).min(area.width.saturating_sub(4));
-        let h = (area.height * 82 / 100).max(12).min(area.height.saturating_sub(4));
-        let rect = centered_rect(area, w, h);
+        let rect = area;
         f.render_widget(Clear, rect);
         let rendered = render_markdown(content, " ");
         let p = Paragraph::new(rendered)
@@ -2807,21 +3585,43 @@ impl App {
         let Some((list, idx)) = &self.sessions_picker else {
             return;
         };
-        let rect = centered_rect(area, 72.min(area.width.saturating_sub(4)), 14);
+        let modal_h = 16.min(area.height.saturating_sub(4)).max(6);
+        let rect = centered_rect(area, 76.min(area.width.saturating_sub(4)), modal_h);
         f.render_widget(Clear, rect);
+        let inner_h = modal_h.saturating_sub(2) as usize;
+        let selected = (*idx).min(list.len().saturating_sub(1));
+        let scroll_start = selected.saturating_sub(inner_h.saturating_sub(1));
+
         let items: Vec<ListItem> = list
             .iter()
             .enumerate()
+            .skip(scroll_start)
+            .take(inner_h)
             .map(|(i, s)| {
-                let st = if i == *idx {
-                    Style::default().fg(Color::Black).bg(Theme::ACCENT)
+                let st = if i == selected {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Theme::ACCENT)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Theme::text()
                 };
+                let dir_tag = s
+                    .cwd
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(|n| format!("[{n}] "))
+                    .unwrap_or_default();
+                let label = s
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(&s.preview);
                 ListItem::new(Span::styled(
                     format!(
-                        " {}  ({:>2} msgs)  {}",
-                        s.id, s.message_count, s.preview
+                        " {}  ({:>2})  {dir_tag}{label}",
+                        s.id, s.message_count
                     ),
                     st,
                 ))
@@ -2833,7 +3633,11 @@ impl App {
                     .borders(Borders::ALL)
                     .border_style(Theme::border_focus())
                     .style(Style::default().bg(Theme::BG_MODAL))
-                    .title(" Sessions (Enter to resume · Esc to close) "),
+                    .title(format!(
+                        " Sessions ({}/{}) — ↑↓/wheel · Enter resume · Esc close ",
+                        selected + 1,
+                        list.len()
+                    )),
             ),
             rect,
         );
@@ -2875,7 +3679,7 @@ fn wrap_line_styled(line: Line<'static>, max_width: usize) -> Vec<Line<'static>>
         let mut first = true;
 
         for ch in span.content.chars() {
-            let cw = if ch.is_ascii() { 1 } else { 2 };
+            let cw = char_col_width(ch);
             let is_ws = ch.is_whitespace();
             if first {
                 buf_ws = is_ws;
@@ -2893,11 +3697,54 @@ fn wrap_line_styled(line: Line<'static>, max_width: usize) -> Vec<Line<'static>>
         }
     }
 
+    // Preserve hanging indent on continuation rows so wrapped lines stay aligned.
+    let indent_w = {
+        let mut w = 0usize;
+        let mut idx = 0usize;
+        while idx < tokens.len() && tokens[idx].3 {
+            w += tokens[idx].2;
+            idx += 1;
+        }
+        if let Some((tok, _, tw, false)) = tokens.get(idx) {
+            let is_bullet = matches!(tok.as_str(), "•" | "·" | "-" | "*" | "▸" | "▾");
+            let is_numbered = tok.len() >= 2
+                && tok.ends_with('.')
+                && tok[..tok.len() - 1].chars().all(|c| c.is_ascii_digit());
+            if is_bullet || is_numbered {
+                w += *tw;
+                if let Some((_, _, spw, true)) = tokens.get(idx + 1) {
+                    w += *spw;
+                }
+            }
+        }
+        w.min(max_width.saturating_div(3)).min(12)
+    };
+    let indent_str = if indent_w > 0 {
+        Some(" ".repeat(indent_w))
+    } else {
+        None
+    };
+
+    let push_new_row =
+        |rows: &mut Vec<Line<'static>>, cur_spans: &mut Vec<Span<'static>>, cur_w: &mut usize| {
+            rows.push(Line::from(std::mem::take(cur_spans)));
+            if let Some(ref pad) = indent_str {
+                cur_spans.push(Span::raw(pad.clone()));
+                *cur_w = indent_w;
+            } else {
+                *cur_w = 0;
+            }
+        };
+
     let mut rows: Vec<Line<'static>> = Vec::new();
     let mut cur_spans: Vec<Span<'static>> = Vec::new();
     let mut cur_w = 0usize;
 
     for (text, style, tw, is_ws) in tokens {
+        // Drop leading spaces created by a line break so continuation lines align cleanly.
+        if is_ws && !rows.is_empty() && cur_w == indent_w {
+            continue;
+        }
         if cur_w + tw <= max_width {
             cur_spans.push(Span::styled(text, style));
             cur_w += tw;
@@ -2906,27 +3753,27 @@ fn wrap_line_styled(line: Line<'static>, max_width: usize) -> Vec<Line<'static>>
         if is_ws {
             // Drop wrapping whitespace cleanly at the line break.
             if !cur_spans.is_empty() {
-                rows.push(Line::from(std::mem::take(&mut cur_spans)));
-                cur_w = 0;
+                push_new_row(&mut rows, &mut cur_spans, &mut cur_w);
             }
             continue;
         }
-        if cur_w > 0 {
-            rows.push(Line::from(std::mem::take(&mut cur_spans)));
-            cur_w = 0;
+        if cur_w > indent_w || (rows.is_empty() && cur_w > 0) {
+            push_new_row(&mut rows, &mut cur_spans, &mut cur_w);
         }
-        if tw <= max_width {
+        let avail = max_width.saturating_sub(cur_w).max(1);
+        if tw <= avail {
             cur_spans.push(Span::styled(text, style));
-            cur_w = tw;
+            cur_w += tw;
         } else {
-            // Single token wider than the viewport: hard-break by character.
+            // Single token wider than available width: hard-break by character.
             let mut chunk = String::new();
             let mut cw_sum = 0usize;
             for ch in text.chars() {
-                let cw = if ch.is_ascii() { 1 } else { 2 };
-                if cw_sum + cw > max_width && cw_sum > 0 {
+                let cw = char_col_width(ch);
+                let line_avail = max_width.saturating_sub(cur_w).max(1);
+                if cw_sum + cw > line_avail && cw_sum > 0 {
                     cur_spans.push(Span::styled(std::mem::take(&mut chunk), style));
-                    rows.push(Line::from(std::mem::take(&mut cur_spans)));
+                    push_new_row(&mut rows, &mut cur_spans, &mut cur_w);
                     cw_sum = 0;
                 }
                 chunk.push(ch);
@@ -2934,7 +3781,7 @@ fn wrap_line_styled(line: Line<'static>, max_width: usize) -> Vec<Line<'static>>
             }
             if !chunk.is_empty() {
                 cur_spans.push(Span::styled(chunk, style));
-                cur_w = cw_sum;
+                cur_w += cw_sum;
             }
         }
     }
@@ -2943,4 +3790,91 @@ fn wrap_line_styled(line: Line<'static>, max_width: usize) -> Vec<Line<'static>>
         rows.push(Line::from(cur_spans));
     }
     rows
+}
+
+/// Pre-wrap input text to `inner_width` and track the exact visual row containing the cursor.
+fn wrap_input_lines(
+    input: &str,
+    cursor_pos: usize,
+    inner_width: usize,
+    cursor_glyph: &str,
+) -> (Vec<Line<'static>>, usize) {
+    let w = inner_width.max(1);
+    let mut pos = cursor_pos.min(input.len());
+    while pos > 0 && !input.is_char_boundary(pos) {
+        pos -= 1;
+    }
+
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    let mut cur_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_buf = String::new();
+    let mut cur_w = 0usize;
+    let mut cursor_row = 0usize;
+    let mut cursor_placed = false;
+
+    let flush_buf = |spans: &mut Vec<Span<'static>>, buf: &mut String| {
+        if !buf.is_empty() {
+            spans.push(Span::styled(std::mem::take(buf), Theme::text()));
+        }
+    };
+
+    for (idx, ch) in input.char_indices() {
+        if !cursor_placed && idx == pos {
+            if cur_w + 1 > w && cur_w > 0 {
+                flush_buf(&mut cur_spans, &mut cur_buf);
+                rows.push(Line::from(std::mem::take(&mut cur_spans)));
+                cur_w = 0;
+            }
+            flush_buf(&mut cur_spans, &mut cur_buf);
+            cursor_row = rows.len();
+            cur_spans.push(Span::styled(cursor_glyph.to_string(), Theme::accent_bold()));
+            cur_w += 1;
+            cursor_placed = true;
+        }
+
+        if ch == '\n' {
+            flush_buf(&mut cur_spans, &mut cur_buf);
+            rows.push(Line::from(std::mem::take(&mut cur_spans)));
+            cur_w = 0;
+            continue;
+        }
+
+        let cw = char_col_width(ch);
+        if cur_w + cw > w && cur_w > 0 {
+            flush_buf(&mut cur_spans, &mut cur_buf);
+            rows.push(Line::from(std::mem::take(&mut cur_spans)));
+            cur_w = 0;
+        }
+        cur_buf.push(ch);
+        cur_w += cw;
+    }
+
+    if !cursor_placed {
+        if cur_w + 1 > w && cur_w > 0 {
+            flush_buf(&mut cur_spans, &mut cur_buf);
+            rows.push(Line::from(std::mem::take(&mut cur_spans)));
+        }
+        flush_buf(&mut cur_spans, &mut cur_buf);
+        cursor_row = rows.len();
+        cur_spans.push(Span::styled(cursor_glyph.to_string(), Theme::accent_bold()));
+    }
+
+    flush_buf(&mut cur_spans, &mut cur_buf);
+    rows.push(Line::from(cur_spans));
+
+    (rows, cursor_row)
+}
+
+/// Approximate terminal column width (box-drawing, arrows, bullets, middle dot = 1 col; CJK/emoji = 2 cols).
+fn char_col_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        return 1;
+    }
+    let u = ch as u32;
+    // Box Drawing, Block Elements, Geometric Shapes, Misc Symbols (✓, ▸, ▾, ○, ●), Dingbats, General Punctuation (·, …, –, —)
+    if (0x2000..=0x27BF).contains(&u) || (0x2B00..=0x2BFF).contains(&u) || (0x00A0..=0x024F).contains(&u) {
+        1
+    } else {
+        2
+    }
 }

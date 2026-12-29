@@ -270,13 +270,29 @@ pub struct SkillSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct ProviderSummary {
+    pub name: String,
+    pub base_url: String,
+    pub has_key: bool,
+    pub default_model: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum AgentEvent {
     TurnStarted,
     StreamDelta(String),
     ReasoningDelta(String),
+    ToolCallGenerating {
+        name: String,
+        args_len: usize,
+    },
     AssistantMessageComplete {
         content: String,
         reasoning: Option<String>,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+        elapsed_ms: u64,
     },
     ToolStarted {
         id: String,
@@ -308,18 +324,33 @@ pub enum AgentEvent {
     Error(String),
     TurnFinished,
     AutoModeChanged(bool),
+    PlanModeChanged(bool),
     ModelChanged {
         model: String,
         profile: Option<String>,
         base_url: String,
     },
+    ProvidersLoaded {
+        active: Option<String>,
+        providers: Vec<ProviderSummary>,
+        current_base_url: String,
+        current_model: String,
+    },
+    ModelsFetched {
+        provider: String,
+        base_url: String,
+        models: Vec<String>,
+        error: Option<String>,
+    },
     SessionLoaded {
         session_id: String,
+        cwd: Option<String>,
         messages: Vec<Message>,
     },
     SessionCleared {
         session_id: String,
     },
+    SessionTitleUpdated(String),
     ShellEscapeOutput {
         command: String,
         output: String,
@@ -343,8 +374,26 @@ pub enum UiCommand {
         answer: String,
     },
     CancelTurn,
+    TogglePlanMode,
     LoadSession(String),
     ListArtifacts,
+    ListProviders,
+    SelectProvider(String),
+    FetchModels {
+        provider: String,
+        base_url: String,
+        api_key: String,
+    },
+    AddProvider {
+        name: String,
+        base_url: String,
+        api_key: String,
+        api_key_env: Option<String>,
+    },
+    SelectModel {
+        provider: Option<String>,
+        model: String,
+    },
     UpdateConfig {
         base_url: String,
         api_key: String,

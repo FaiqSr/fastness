@@ -52,7 +52,7 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cwd = std::env::current_dir()?;
+    let mut cwd = std::env::current_dir()?;
     let cfg = Config::load(
         cli.config.as_deref(),
         cli.model.as_deref(),
@@ -60,8 +60,16 @@ async fn main() -> Result<()> {
     )?;
 
     let (session, history) = match cli.resume.as_deref() {
-        Some(id) => SessionStore::open_existing(id)?,
-        None => (SessionStore::new_session()?, Vec::new()),
+        Some(id) => {
+            let (s, h) = SessionStore::open_existing(id)?;
+            if let Some(ref saved_cwd) = s.cwd {
+                if saved_cwd.is_dir() {
+                    cwd = saved_cwd.clone();
+                }
+            }
+            (s, h)
+        }
+        None => (SessionStore::new_session_in(Some(cwd.clone()))?, Vec::new()),
     };
 
     // Connect configured MCP servers (stdio + HTTP/SSE) with per-server timeouts
