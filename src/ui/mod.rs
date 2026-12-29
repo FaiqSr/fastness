@@ -136,6 +136,17 @@ struct DiffViewerState {
 }
 
 #[derive(Debug, Clone)]
+struct McpModalState {
+    selected: usize,
+    adding: bool,
+    field: usize, // 0=transport (stdio|http), 1=name, 2=cmd_or_url, 3=args
+    transport_http: bool,
+    name: String,
+    target: String,
+    args: String,
+}
+
+#[derive(Debug, Clone)]
 struct PsModalState {
     selected: usize,
     logs_id: String,
@@ -347,6 +358,7 @@ pub struct App {
     diff_viewer: Option<DiffViewerState>,
     bg_processes: Vec<BgProcessSnapshot>,
     ps_modal: Option<PsModalState>,
+    mcp_modal: Option<McpModalState>,
 
     cmd_tx: mpsc::UnboundedSender<UiCommand>,
     evt_rx: mpsc::UnboundedReceiver<AgentEvent>,
@@ -402,7 +414,7 @@ impl App {
             auto_mode,
             plan_mode: false,
             show_inspector: true,
-            expand_thinking: true,
+            expand_thinking: false,
             expand_tools: false,
             expanded_cards: HashSet::new(),
             card_hitboxes: Vec::new(),
@@ -458,6 +470,7 @@ impl App {
             diff_viewer: None,
             bg_processes: Vec::new(),
             ps_modal: None,
+            mcp_modal: None,
             cmd_tx,
             evt_rx,
             should_quit: false,
@@ -1076,9 +1089,35 @@ impl App {
             return;
         }
 
-        // Toggle expand/collapse all tool call outputs
+        // Open full-screen /resume session picker
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('h') {
+            if self.sessions_picker.is_some() {
+                self.sessions_picker = None;
+            } else {
+                match SessionStore::list_sessions() {
+                    Ok(list) if !list.is_empty() => {
+                        self.sessions_picker = Some((list, 0));
+                    }
+                    Ok(_) => {
+                        self.items
+                            .push(ChatItem::Notice("No saved sessions yet.".into()));
+                    }
+                    Err(e) => {
+                        self.items.push(ChatItem::Error(e.to_string()));
+                    }
+                }
+            }
+            return;
+        }
+
+        // Toggle expand/collapse ALL AI process details (tools + thinking)
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
-            self.expand_tools = !self.expand_tools;
+            let next = !self.expand_tools;
+            self.expand_tools = next;
+            self.expand_thinking = next;
+            if !next {
+                self.expanded_cards.clear();
+            }
             return;
         }
 
@@ -1132,6 +1171,12 @@ impl App {
         // 1e. Full-screen /ps background process viewer
         if self.ps_modal.is_some() {
             self.handle_ps_key(key);
+            return;
+        }
+
+        // 1f. Full-screen /mcp server manager
+        if self.mcp_modal.is_some() {
+            self.handle_mcp_key(key);
             return;
         }
 
@@ -2429,6 +2474,18 @@ impl App {
             let _ = self.cmd_tx.send(UiCommand::ListBgProcesses);
             return;
         }
+        if trimmed == "/mcp" {
+            self.mcp_modal = Some(McpModalState {
+                selected: 0,
+                adding: false,
+                field: 0,
+                transport_http: false,
+                name: String::new(),
+                target: String::new(),
+                args: String::new(),
+            });
+            return;
+        }
         if trimmed == "/settings" {
             let mut st = self.settings_saved.clone();
             st.model = self.model.clone();
@@ -2619,6 +2676,8 @@ impl App {
             self.render_diff_viewer(f, area);
         } else if self.ps_modal.is_some() {
             self.render_ps_modal(f, area);
+        } else if self.mcp_modal.is_some() {
+            self.render_mcp_modal(f, area);
         } else if self.artifact_viewer.is_some() {
             self.render_artifact_viewer(f, area);
         } else if self.artifact_modal.is_some() {
@@ -2856,23 +2915,36 @@ impl App {
 
                         let card_expanded =
                             self.expand_tools || self.expanded_cards.contains(&card.id);
-                        if card.name == "read_file" && !card_expanded {
-                            let bytes = card.full_output.len();
-                            let lines_cnt = card.full_output.lines().count();
-                            let meta = if lines_cnt > 0 {
-                                format!(" [{status_label}{elapsed} · {lines_cnt} lines / {bytes}B — click]")
+                        if !card_expanded {
+                            let arg_short: String = card
+                                .args_preview
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(52)
+                                .collect();
+                            let extra = if card.name == "read_file" {
+                                let lines_cnt = card.full_output.lines().count();
+                                let bytes = card.full_output.len();
+                                if lines_cnt > 0 {
+                                    format!(" · {lines_cnt}L/{bytes}B")
+                                } else {
+                                    String::new()
+                                }
                             } else {
-                                format!(" [{status_label}{elapsed}]")
+                                String::new()
                             };
+                            let meta = format!(" [{status_label}{elapsed}{extra} — Ctrl+O]");
                             item_lines.push(Line::from(vec![
                                 Span::styled("  ▸ ", Theme::muted()),
                                 Span::styled(
-                                    format!("{icon} Read "),
+                                    format!("{icon} {tool_label} "),
                                     Style::default()
                                         .fg(color)
                                         .add_modifier(Modifier::BOLD),
                                 ),
-                                Span::styled(card.args_preview.clone(), Theme::text()),
+                                Span::styled(arg_short, Theme::text()),
                                 Span::styled(meta, Theme::muted()),
                             ]));
                         } else {
@@ -3159,16 +3231,66 @@ impl App {
             ]));
         }
 
-        // O(num_items) total height calculation + click hitbox table — ZERO cloning of off-screen history!
+        // Build compact grouped runs when `!self.expand_tools` (folds thinking + tools + intermediate token lines into 1 summary line per run)
+        enum RenderSeg<'a> {
+            Cached(&'a [Line<'static>], Option<String>),
+            Group(Line<'static>),
+        }
+        let mut segments: Vec<RenderSeg<'_>> = Vec::with_capacity(self.items.len());
+        if !self.expand_tools {
+            let mut idx = 0usize;
+            let len = self.items.len();
+            while idx < len {
+                if is_groupable_item(&self.items, idx, &self.expanded_cards) {
+                    let start = idx;
+                    while idx < len && is_groupable_item(&self.items, idx, &self.expanded_cards) {
+                        idx += 1;
+                    }
+                    if idx - start >= 2 {
+                        segments.push(RenderSeg::Group(build_process_group_line(
+                            &self.items[start..idx],
+                            self.busy && idx == len,
+                            self.spinner_tick,
+                        )));
+                        continue;
+                    }
+                    idx = start;
+                }
+                if let Some(ls) = self.cached_lines.get(idx).and_then(|o| o.as_deref()) {
+                    let cid = match self.items.get(idx) {
+                        Some(ChatItem::Tool(c)) => Some(c.id.clone()),
+                        _ => None,
+                    };
+                    segments.push(RenderSeg::Cached(ls, cid));
+                }
+                idx += 1;
+            }
+        } else {
+            for (i, cached) in self.cached_lines.iter().enumerate() {
+                if let Some(ls) = cached.as_deref() {
+                    let cid = match self.items.get(i) {
+                        Some(ChatItem::Tool(c)) => Some(c.id.clone()),
+                        _ => None,
+                    };
+                    segments.push(RenderSeg::Cached(ls, cid));
+                }
+            }
+        }
+
+        // O(num_segments) total height calculation + click hitbox table — ZERO cloning of off-screen history!
         self.card_hitboxes.clear();
         let mut visual_lines = welcome_lines.len();
-        for (i, cached) in self.cached_lines.iter().enumerate() {
-            if let Some(ls) = cached {
-                let start = visual_lines;
-                visual_lines += ls.len();
-                if let Some(ChatItem::Tool(card)) = self.items.get(i) {
-                    self.card_hitboxes
-                        .push((start, visual_lines, card.id.clone()));
+        for seg in &segments {
+            let start = visual_lines;
+            match seg {
+                RenderSeg::Cached(ls, cid) => {
+                    visual_lines += ls.len();
+                    if let Some(id) = cid {
+                        self.card_hitboxes.push((start, visual_lines, id.clone()));
+                    }
+                }
+                RenderSeg::Group(_) => {
+                    visual_lines += 1;
                 }
             }
         }
@@ -3201,12 +3323,18 @@ impl App {
         if !welcome_lines.is_empty() {
             push_slice(&welcome_lines, &mut cursor, &mut visible);
         }
-        for cached in &self.cached_lines {
+        for seg in &segments {
             if cursor >= view_end {
                 break;
             }
-            if let Some(ls) = cached {
-                push_slice(ls, &mut cursor, &mut visible);
+            match seg {
+                RenderSeg::Cached(ls, _) => push_slice(ls, &mut cursor, &mut visible),
+                RenderSeg::Group(gl) => {
+                    if cursor >= view_start && cursor < view_end {
+                        visible.push(gl.clone());
+                    }
+                    cursor += 1;
+                }
             }
         }
         if cursor < view_end && !live_lines.is_empty() {
@@ -4267,6 +4395,202 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn handle_mcp_key(&mut self, key: KeyEvent) {
+        let Some(ms) = self.mcp_modal.as_mut() else {
+            return;
+        };
+        if ms.adding {
+            match key.code {
+                KeyCode::Esc => {
+                    ms.adding = false;
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    let max_f = if ms.transport_http { 3 } else { 4 };
+                    ms.field = (ms.field + 1) % max_f;
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    let max_f = if ms.transport_http { 3 } else { 4 };
+                    ms.field = (ms.field + max_f - 1) % max_f;
+                }
+                KeyCode::Left | KeyCode::Right if ms.field == 0 => {
+                    ms.transport_http = !ms.transport_http;
+                }
+                KeyCode::Backspace => match ms.field {
+                    1 => { ms.name.pop(); }
+                    2 => { ms.target.pop(); }
+                    3 => { ms.args.pop(); }
+                    _ => {}
+                },
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    match ms.field {
+                        1 => ms.name.push(c),
+                        2 => ms.target.push(c),
+                        3 => ms.args.push(c),
+                        _ => {}
+                    }
+                }
+                KeyCode::Enter => {
+                    let name = ms.name.trim().to_string();
+                    let target = ms.target.trim().to_string();
+                    if !name.is_empty() && !target.is_empty() {
+                        let (command, args, url) = if ms.transport_http {
+                            (None, Vec::new(), Some(target))
+                        } else {
+                            let arg_list: Vec<String> = ms
+                                .args
+                                .split_whitespace()
+                                .map(|s| s.to_string())
+                                .collect();
+                            (Some(target), arg_list, None)
+                        };
+                        ms.adding = false;
+                        ms.name.clear();
+                        ms.target.clear();
+                        ms.args.clear();
+                        let _ = self.cmd_tx.send(UiCommand::AddMcpServer {
+                            name,
+                            command,
+                            args,
+                            url,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.mcp_modal = None;
+            }
+            KeyCode::Up => {
+                ms.selected = ms.selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if ms.selected + 1 < self.mcp_statuses.len() {
+                    ms.selected += 1;
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                ms.adding = true;
+                ms.field = 0;
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(s) = self.mcp_statuses.get(ms.selected) {
+                    let _ = self.cmd_tx.send(UiCommand::RemoveMcpServer(s.name.clone()));
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                let _ = self.cmd_tx.send(UiCommand::ReloadMcpServers);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_mcp_modal(&self, f: &mut Frame, area: Rect) {
+        let Some(ms) = &self.mcp_modal else {
+            return;
+        };
+        f.render_widget(Clear, area);
+        let mut lines: Vec<Line<'static>> = vec![
+            Line::from(Span::styled(
+                " MCP Servers (saved to ~/.config/fastness/config.toml · CLI: `fastness mcp add/list/remove`)",
+                Theme::muted(),
+            )),
+            Line::raw(""),
+        ];
+        if ms.adding {
+            let transport_label = if ms.transport_http {
+                "http (Streamable HTTP/SSE)"
+            } else {
+                "stdio (local command)"
+            };
+            let row = |idx: usize, label: &str, val: &str, hint: &str| {
+                let active = ms.field == idx;
+                Line::from(vec![
+                    Span::styled(
+                        if active { " ▸ " } else { "   " },
+                        if active { Theme::accent_bold() } else { Theme::text() },
+                    ),
+                    Span::styled(format!("{label:<14}: "), if active { Theme::accent_bold() } else { Theme::text() }),
+                    Span::styled(
+                        format!("{val:<38}"),
+                        if active {
+                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                        } else {
+                            Theme::muted()
+                        },
+                    ),
+                    Span::styled(hint.to_string(), Theme::muted()),
+                ])
+            };
+            lines.push(row(0, "Transport", transport_label, "←/→ toggle"));
+            lines.push(row(1, "Name", &ms.name, "e.g. filesystem"));
+            lines.push(row(
+                2,
+                if ms.transport_http { "URL" } else { "Command" },
+                &ms.target,
+                if ms.transport_http { "https://..." } else { "e.g. npx" },
+            ));
+            if !ms.transport_http {
+                lines.push(row(
+                    3,
+                    "Args",
+                    &ms.args,
+                    "e.g. -y @modelcontextprotocol/server-filesystem .",
+                ));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                " [↑↓/Tab] Field   [←→] Transport   [Enter] Add & connect   [Esc] Back",
+                Theme::accent_bold(),
+            )));
+        } else {
+            if self.mcp_statuses.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    " (no MCP servers configured — press `a` to add one)",
+                    Theme::muted(),
+                )));
+            } else {
+                for (i, s) in self.mcp_statuses.iter().enumerate() {
+                    let sel = i == ms.selected;
+                    let (icon, color, detail) = match &s.error {
+                        None => ("●", Theme::OK, format!("{} lazy tools", s.tool_count)),
+                        Some(e) => ("✗", Theme::DANGER, e.clone()),
+                    };
+                    let bg = if sel { Color::Rgb(42, 46, 66) } else { Theme::BG_MODAL };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!(" {icon} "), Style::default().fg(color).bg(bg)),
+                        Span::styled(
+                            format!("{:<16} ", s.name),
+                            Style::default().fg(Color::White).bg(bg).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("[{:<6}] ", s.transport), Style::default().fg(Theme::TEXT_MUTED).bg(bg)),
+                        Span::styled(detail, Style::default().fg(color).bg(bg)),
+                    ]));
+                }
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                " [↑↓] Select   [a] Add server   [d] Remove   [r] Reconnect all   [Esc] Close",
+                Theme::accent_bold(),
+            )));
+        }
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Theme::border_focus())
+                    .style(Style::default().bg(Theme::BG_MODAL))
+                    .title(" /mcp — MCP Servers "),
+            ),
+            area,
+        );
     }
 
     fn handle_ps_key(&mut self, key: KeyEvent) {
@@ -5340,6 +5664,119 @@ fn render_diff_split(diff_text: &str, path: &str, inner_width: usize) -> Vec<Lin
     }
     flush_pair(&mut out, &mut del_buf, &mut add_buf, &mut hl_old, &mut hl_new);
     out
+}
+
+fn is_groupable_item(items: &[ChatItem], idx: usize, expanded_cards: &HashSet<String>) -> bool {
+    match &items[idx] {
+        ChatItem::Tool(card) => !expanded_cards.contains(&card.id),
+        ChatItem::Assistant { content, reasoning } => {
+            content.trim().is_empty() && reasoning.as_deref().map(|r| !r.trim().is_empty()).unwrap_or(false)
+        }
+        ChatItem::Notice(msg) if msg.starts_with("↳ tokens:") => {
+            // Fold token lines that belong to intermediate tool/thinking steps
+            let prev_is_process = idx > 0
+                && match &items[idx - 1] {
+                    ChatItem::Tool(_) => true,
+                    ChatItem::Assistant { content, .. } => content.trim().is_empty(),
+                    _ => false,
+                };
+            let next_is_tool = items[idx + 1..]
+                .iter()
+                .take_while(|it| !matches!(it, ChatItem::User(_)))
+                .any(|it| matches!(it, ChatItem::Tool(_)));
+            prev_is_process || next_is_tool
+        }
+        _ => false,
+    }
+}
+
+fn build_process_group_line(slice: &[ChatItem], tail_busy: bool, spinner_tick: usize) -> Line<'static> {
+    let mut shell_n = 0usize;
+    let mut read_n = 0usize;
+    let mut edit_n = 0usize;
+    let mut search_n = 0usize;
+    let mut web_n = 0usize;
+    let mut other_n = 0usize;
+    let mut think_n = 0usize;
+    let mut running = tail_busy;
+    let mut errors = 0usize;
+    let mut total_ms = 0u64;
+
+    for it in slice {
+        match it {
+            ChatItem::Tool(c) => {
+                total_ms += c.elapsed_ms;
+                match c.status {
+                    ToolCardStatus::Running => running = true,
+                    ToolCardStatus::Error | ToolCardStatus::Denied => errors += 1,
+                    ToolCardStatus::Done => {}
+                }
+                match c.name.as_str() {
+                    "shell" | "shell_bg" | "bg_logs" | "bg_kill" => shell_n += 1,
+                    "read_file" => read_n += 1,
+                    "write_file" | "edit_file" => edit_n += 1,
+                    "search_files" => search_n += 1,
+                    "web_search" | "web_fetch" | "browser_open" | "browser_click" | "browser_type" | "browser_eval" => web_n += 1,
+                    _ => other_n += 1,
+                }
+            }
+            ChatItem::Assistant { .. } => think_n += 1,
+            _ => {}
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if shell_n > 0 {
+        parts.push(format!("{shell_n} shell"));
+    }
+    if read_n > 0 {
+        parts.push(format!("{read_n} read"));
+    }
+    if edit_n > 0 {
+        parts.push(format!("{edit_n} edit"));
+    }
+    if search_n > 0 {
+        parts.push(format!("{search_n} search"));
+    }
+    if web_n > 0 {
+        parts.push(format!("{web_n} web"));
+    }
+    if other_n > 0 {
+        parts.push(format!("{other_n} tool"));
+    }
+    if think_n > 0 {
+        parts.push(format!("{think_n} thinking"));
+    }
+    if errors > 0 {
+        parts.push(format!("{errors} err"));
+    }
+    let summary = parts.join(" · ");
+    let elapsed = if total_ms >= 1000 {
+        format!(" · {:.2}s", total_ms as f64 / 1000.0)
+    } else if total_ms > 0 {
+        format!(" · {total_ms}ms")
+    } else {
+        String::new()
+    };
+
+    let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let (icon, color, verb) = if running {
+        (spinner[spinner_tick % spinner.len()], Theme::WARN, "Working… ")
+    } else if errors > 0 {
+        ("⚠", Theme::WARN, "Ran ")
+    } else {
+        ("✓", Theme::OK, "Ran ")
+    };
+
+    Line::from(vec![
+        Span::styled("  ▸ ", Theme::muted()),
+        Span::styled(
+            format!("{icon} {verb}"),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(summary, Theme::text()),
+        Span::styled(format!("{elapsed} — Ctrl+O to expand"), Theme::muted()),
+    ])
 }
 
 /// Approximate terminal column width (box-drawing, arrows, bullets, middle dot = 1 col; CJK/emoji = 2 cols).

@@ -1,4 +1,4 @@
-use crate::config::{Config, ProviderConfig};
+use crate::config::{Config, McpServerConfig, ProviderConfig};
 use crate::context::{
     build_system_prompt, compute_token_breakdown, detect_project_rules_pointer, short_preview,
     spill_or_truncate,
@@ -415,6 +415,43 @@ impl AgentRuntime {
                         let _ = tx.send(AgentEvent::BgProcessesUpdated(snaps));
                     });
                 }
+                UiCommand::AddMcpServer {
+                    name,
+                    command,
+                    args,
+                    url,
+                } => {
+                    let clean_name = name.trim().to_string();
+                    if clean_name.is_empty() {
+                        let _ = self.tx.send(AgentEvent::Error("MCP server name is required.".into()));
+                    } else {
+                        let srv = McpServerConfig {
+                            command: command.filter(|s| !s.trim().is_empty()),
+                            args,
+                            env: std::collections::BTreeMap::new(),
+                            url: url.filter(|s| !s.trim().is_empty()),
+                            headers: std::collections::BTreeMap::new(),
+                        };
+                        self.cfg.mcp_servers.insert(clean_name.clone(), srv);
+                        let _ = self.cfg.save_to(&Config::default_config_path());
+                        self.reload_mcp().await;
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Added & connected MCP server '{clean_name}'."
+                        )));
+                    }
+                }
+                UiCommand::RemoveMcpServer(name) => {
+                    if self.cfg.mcp_servers.remove(&name).is_some() {
+                        let _ = self.cfg.save_to(&Config::default_config_path());
+                        self.reload_mcp().await;
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Removed MCP server '{name}'."
+                        )));
+                    }
+                }
+                UiCommand::ReloadMcpServers => {
+                    self.reload_mcp().await;
+                }
                 UiCommand::SelectProvider(name) => {
                     match self.cfg.apply_provider(&name) {
                         Ok(()) => {
@@ -692,6 +729,16 @@ impl AgentRuntime {
                 .unwrap_or(0);
             let _ = tx.send(AgentEvent::GitStatusUpdated { branch, dirty_count });
         });
+    }
+
+    async fn reload_mcp(&mut self) {
+        let mcp = McpManager::connect_all(&self.cfg.mcp_servers).await;
+        self.mcp = mcp;
+        self.registry = ToolRegistry::new(&self.mcp.tools);
+        let _ = self
+            .tx
+            .send(AgentEvent::McpStatusUpdated(self.mcp.statuses.clone()));
+        self.emit_context_update();
     }
 
     fn emit_bg_processes(&self) {

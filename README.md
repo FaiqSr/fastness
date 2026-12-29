@@ -103,8 +103,9 @@ fastness
 | `Up` / `Down` | Move across lines in multiline input, or browse history on first/last line |
 | `Enter` (while running) | Steer prompt right after the current step/tool finishes |
 | `Shift+Tab` | Toggle `PLAN` / `BUILD` mode |
-| `Ctrl+O` | Expand / collapse all tool cards |
+| `Ctrl+O` | Expand / collapse all AI process details (tool cards + thinking) |
 | `Ctrl+T` | Expand / collapse live thinking blocks |
+| `Ctrl+H` | Open / close full-screen `/resume` session picker |
 | `Ctrl+B` | Toggle right Inspector sidebar |
 | `Esc` | Cancel active turn / close active modal |
 

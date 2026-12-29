@@ -420,6 +420,14 @@ pub enum UiCommand {
     GetBgLogs(String),
     KillBgProcess(String),
     ClearBgProcesses,
+    AddMcpServer {
+        name: String,
+        command: Option<String>,
+        args: Vec<String>,
+        url: Option<String>,
+    },
+    RemoveMcpServer(String),
+    ReloadMcpServers,
     #[allow(dead_code)]
     ListProviders,
     SelectProvider(String),
