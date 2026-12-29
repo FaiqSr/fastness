@@ -6,6 +6,7 @@ use crate::context::{
 use crate::guard::{check_dangerous_command, is_safe_readonly_command};
 use crate::llm::LlmClient;
 use crate::mcp::McpManager;
+use crate::proc_mgr::ProcessManager;
 use crate::session::SessionStore;
 use crate::skills::{discover_skills, summarize_skills, SkillEntry};
 use crate::tools::browser::{dispatch as browser_dispatch, SharedBrowser};
@@ -14,8 +15,8 @@ use crate::tools::fs_extra::{edit_file, search_files};
 use crate::tools::web::{web_fetch, web_search};
 use crate::tools::ToolRegistry;
 use crate::types::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, DiffFileEntry, Message,
-    ProviderSummary, Role, ToolCardStatus, UiCommand, UsageStats,
+    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, BgProcessSnapshot,
+    DiffFileEntry, Message, ProviderSummary, Role, ToolCardStatus, UiCommand, UsageStats,
 };
 use crate::undo::UndoStack;
 use anyhow::Result;
@@ -45,6 +46,7 @@ pub struct AgentRuntime {
     pub pending_steer: VecDeque<String>,
     pub last_prompt_tokens: Option<usize>,
     pub browser: Arc<SharedBrowser>,
+    pub procs: ProcessManager,
     pub tx: mpsc::UnboundedSender<AgentEvent>,
     pub rx: mpsc::UnboundedReceiver<UiCommand>,
 }
@@ -173,6 +175,11 @@ fn describe_tool_action(name: &str, args: &Value, cwd: &std::path::Path) -> Stri
         "browser_click" => "Mengklik elemen di halaman browser".to_string(),
         "browser_type" => "Mengetik teks di halaman browser".to_string(),
         "browser_eval" => "Menjalankan JavaScript di browser".to_string(),
+        "shell_bg" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("command");
+            let first = cmd.split_whitespace().next().unwrap_or("command");
+            format!("Menjalankan proses background ({first})")
+        }
         _ => format!("Menjalankan tool {name}"),
     }
 }
@@ -230,6 +237,7 @@ impl AgentRuntime {
             pending_steer: VecDeque::new(),
             last_prompt_tokens: None,
             browser,
+            procs: ProcessManager::new(),
             tx,
             rx,
         }
@@ -357,6 +365,55 @@ impl AgentRuntime {
                 }
                 UiCommand::ListProviders => {
                     self.emit_providers_loaded();
+                }
+                UiCommand::ListBgProcesses => {
+                    self.emit_bg_processes();
+                }
+                UiCommand::GetBgLogs(id) => {
+                    self.emit_bg_logs(id);
+                }
+                UiCommand::KillBgProcess(id) => {
+                    let procs = self.procs.clone();
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        let ok = procs.kill(&id).await;
+                        if ok {
+                            let _ = tx.send(AgentEvent::SystemNotice(format!("Stopped background process {id}.")));
+                        }
+                        let list = procs.list().await;
+                        let snaps = list
+                            .into_iter()
+                            .map(|p| BgProcessSnapshot {
+                                id: p.id,
+                                command: p.command,
+                                running: p.status.is_running(),
+                                status_label: p.status.label(),
+                                line_count: p.line_count,
+                                started_at: p.started_at,
+                            })
+                            .collect();
+                        let _ = tx.send(AgentEvent::BgProcessesUpdated(snaps));
+                    });
+                }
+                UiCommand::ClearBgProcesses => {
+                    let procs = self.procs.clone();
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        procs.clear_finished().await;
+                        let list = procs.list().await;
+                        let snaps = list
+                            .into_iter()
+                            .map(|p| BgProcessSnapshot {
+                                id: p.id,
+                                command: p.command,
+                                running: p.status.is_running(),
+                                status_label: p.status.label(),
+                                line_count: p.line_count,
+                                started_at: p.started_at,
+                            })
+                            .collect();
+                        let _ = tx.send(AgentEvent::BgProcessesUpdated(snaps));
+                    });
                 }
                 UiCommand::SelectProvider(name) => {
                     match self.cfg.apply_provider(&name) {
@@ -637,6 +694,41 @@ impl AgentRuntime {
         });
     }
 
+    fn emit_bg_processes(&self) {
+        let procs = self.procs.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let list = procs.list().await;
+            let snaps = list
+                .into_iter()
+                .map(|p| BgProcessSnapshot {
+                    id: p.id,
+                    command: p.command,
+                    running: p.status.is_running(),
+                    status_label: p.status.label(),
+                    line_count: p.line_count,
+                    started_at: p.started_at,
+                })
+                .collect();
+            let _ = tx.send(AgentEvent::BgProcessesUpdated(snaps));
+        });
+    }
+
+    fn emit_bg_logs(&self, id: String) {
+        let procs = self.procs.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            if let Some((info, logs)) = procs.logs(&id, 500).await {
+                let _ = tx.send(AgentEvent::BgProcessLogs {
+                    id: info.id,
+                    command: info.command,
+                    status_label: info.status.label(),
+                    logs,
+                });
+            }
+        });
+    }
+
     fn emit_context_update(&self) {
         let idx = self.registry.lazy_index_line(&self.skills);
         let bd = compute_token_breakdown(
@@ -800,6 +892,52 @@ impl AgentRuntime {
                                 }
                                 UiCommand::ListProviders => {
                                     self.emit_providers_loaded();
+                                }
+                                UiCommand::ListBgProcesses => {
+                                    self.emit_bg_processes();
+                                }
+                                UiCommand::GetBgLogs(id) => {
+                                    self.emit_bg_logs(id);
+                                }
+                                UiCommand::KillBgProcess(id) => {
+                                    let procs = self.procs.clone();
+                                    let tx = self.tx.clone();
+                                    tokio::spawn(async move {
+                                        let _ = procs.kill(&id).await;
+                                        let list = procs.list().await;
+                                        let snaps = list
+                                            .into_iter()
+                                            .map(|p| BgProcessSnapshot {
+                                                id: p.id,
+                                                command: p.command,
+                                                running: p.status.is_running(),
+                                                status_label: p.status.label(),
+                                                line_count: p.line_count,
+                                                started_at: p.started_at,
+                                            })
+                                            .collect();
+                                        let _ = tx.send(AgentEvent::BgProcessesUpdated(snaps));
+                                    });
+                                }
+                                UiCommand::ClearBgProcesses => {
+                                    let procs = self.procs.clone();
+                                    let tx = self.tx.clone();
+                                    tokio::spawn(async move {
+                                        procs.clear_finished().await;
+                                        let list = procs.list().await;
+                                        let snaps = list
+                                            .into_iter()
+                                            .map(|p| BgProcessSnapshot {
+                                                id: p.id,
+                                                command: p.command,
+                                                running: p.status.is_running(),
+                                                status_label: p.status.label(),
+                                                line_count: p.line_count,
+                                                started_at: p.started_at,
+                                            })
+                                            .collect();
+                                        let _ = tx.send(AgentEvent::BgProcessesUpdated(snaps));
+                                    });
                                 }
                                 UiCommand::FetchModels {
                                     provider,
@@ -1140,6 +1278,7 @@ impl AgentRuntime {
         if self.plan_mode {
             let blocked_by_plan = (name == "write_file" && !is_artifact_write)
                 || name == "edit_file"
+                || name == "shell_bg"
                 || (name == "shell" && !is_readonly_shell);
             if blocked_by_plan {
                 let msg = if name == "write_file" {
@@ -1263,6 +1402,61 @@ impl AgentRuntime {
                 .await
                 .map(|s| (s, true)),
             "web_fetch" => web_fetch(args).await.map(|s| (s, true)),
+            "shell_bg" => {
+                let cmd = args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if cmd.is_empty() {
+                    Ok(("Error: missing 'command' argument.".into(), false))
+                } else {
+                    match self.procs.spawn(cmd, &self.cwd).await {
+                        Ok(info) => {
+                            self.emit_bg_processes();
+                            Ok((
+                                format!(
+                                    "Started background process {} ({})\nUse bg_logs(id=\"{}\") to inspect output or /ps in TUI.",
+                                    info.id, info.command, info.id
+                                ),
+                                true,
+                            ))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            "bg_logs" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let lines = args
+                    .get("lines")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(100) as usize;
+                match self.procs.logs(id, lines.clamp(1, 500)).await {
+                    Some((info, logs)) => {
+                        let body = if logs.is_empty() {
+                            "(no output yet)".to_string()
+                        } else {
+                            logs
+                        };
+                        Ok((
+                            format!("[{} · {} · {} lines]\n{body}", info.id, info.status.label(), info.line_count),
+                            true,
+                        ))
+                    }
+                    None => Ok((format!("Unknown background process id '{id}'."), false)),
+                }
+            }
+            "bg_kill" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let killed = self.procs.kill(id).await;
+                self.emit_bg_processes();
+                if killed {
+                    Ok((format!("Sent kill signal to {id}."), true))
+                } else {
+                    Ok((format!("Process '{id}' not running or not found."), false))
+                }
+            }
             "ask_user" => {
                 let question = args
                     .get("question")
@@ -1393,6 +1587,7 @@ Commands:
   /diff            Full-screen git diff viewer (0 LLM tokens)
   /status          Show git status --short (0 LLM tokens)
   /copy [code]     Copy last AI reply or code block to clipboard
+  /ps              Background processes & live logs
   /queue           Manage queued messages
   /find <text>     Search & jump in chat history
   /settings        Model settings (effort, temp, top_p, max_tokens)

@@ -5,9 +5,9 @@ use crate::config::Config;
 use crate::session::{SessionInfo, SessionStore};
 use crate::tools::fs_extra::list_workspace_files;
 use crate::types::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, DiffFileEntry, McpServerStatus,
-    Message, ProviderSummary, Role, SkillSummary, TokenBreakdown, ToolCard, ToolCardStatus,
-    ToolListItem, UiCommand, UsageStats,
+    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, BgProcessSnapshot,
+    DiffFileEntry, McpServerStatus, Message, ProviderSummary, Role, SkillSummary, TokenBreakdown,
+    ToolCard, ToolCardStatus, ToolListItem, UiCommand, UsageStats,
 };
 use crate::ui::markdown::render_markdown;
 use crate::ui::theme::Theme;
@@ -136,6 +136,16 @@ struct DiffViewerState {
 }
 
 #[derive(Debug, Clone)]
+struct PsModalState {
+    selected: usize,
+    logs_id: String,
+    logs_command: String,
+    logs_status: String,
+    logs_text: String,
+    log_scroll: u16,
+}
+
+#[derive(Debug, Clone)]
 enum ChatItem {
     User(String),
     Assistant {
@@ -164,6 +174,7 @@ const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
     ("/diff", "Full-screen git diff viewer (0 LLM tokens)", false),
     ("/status", "Show git status --short (0 LLM tokens)", false),
     ("/copy", "Copy last AI reply (or `/copy code`)", false),
+    ("/ps", "Background processes & live logs", false),
     ("/queue", "Manage queued prompts (steer / delete)", false),
     ("/find", "Search & jump in chat history", true),
     ("/undo", "Rewind last chat turn & revert its file edits", false),
@@ -334,6 +345,8 @@ pub struct App {
     artifact_search_matches: Vec<usize>,
     artifact_search_idx: usize,
     diff_viewer: Option<DiffViewerState>,
+    bg_processes: Vec<BgProcessSnapshot>,
+    ps_modal: Option<PsModalState>,
 
     cmd_tx: mpsc::UnboundedSender<UiCommand>,
     evt_rx: mpsc::UnboundedReceiver<AgentEvent>,
@@ -443,6 +456,8 @@ impl App {
             artifact_search_matches: Vec::new(),
             artifact_search_idx: 0,
             diff_viewer: None,
+            bg_processes: Vec::new(),
+            ps_modal: None,
             cmd_tx,
             evt_rx,
             should_quit: false,
@@ -995,6 +1010,38 @@ impl App {
                 self.git_branch = branch;
                 self.git_dirty = dirty_count;
             }
+            AgentEvent::BgProcessesUpdated(list) => {
+                self.bg_processes = list;
+                if let Some(ps) = self.ps_modal.as_mut() {
+                    if !self.bg_processes.is_empty() {
+                        ps.selected = ps.selected.min(self.bg_processes.len() - 1);
+                        let cur = &self.bg_processes[ps.selected];
+                        if ps.logs_id != cur.id {
+                            let id = cur.id.clone();
+                            let _ = self.cmd_tx.send(UiCommand::GetBgLogs(id));
+                        }
+                    } else {
+                        ps.selected = 0;
+                        ps.logs_id.clear();
+                        ps.logs_command.clear();
+                        ps.logs_status.clear();
+                        ps.logs_text.clear();
+                    }
+                }
+            }
+            AgentEvent::BgProcessLogs {
+                id,
+                command,
+                status_label,
+                logs,
+            } => {
+                if let Some(ps) = self.ps_modal.as_mut() {
+                    ps.logs_id = id;
+                    ps.logs_command = command;
+                    ps.logs_status = status_label;
+                    ps.logs_text = logs;
+                }
+            }
             AgentEvent::ShellEscapeOutput {
                 command,
                 output,
@@ -1079,6 +1126,12 @@ impl App {
         // 1d. Full-screen /diff viewer
         if self.diff_viewer.is_some() {
             self.handle_diff_key(key);
+            return;
+        }
+
+        // 1e. Full-screen /ps background process viewer
+        if self.ps_modal.is_some() {
+            self.handle_ps_key(key);
             return;
         }
 
@@ -2364,6 +2417,18 @@ impl App {
             )));
             return;
         }
+        if trimmed == "/ps" {
+            self.ps_modal = Some(PsModalState {
+                selected: 0,
+                logs_id: String::new(),
+                logs_command: String::new(),
+                logs_status: String::new(),
+                logs_text: String::new(),
+                log_scroll: 0,
+            });
+            let _ = self.cmd_tx.send(UiCommand::ListBgProcesses);
+            return;
+        }
         if trimmed == "/settings" {
             let mut st = self.settings_saved.clone();
             st.model = self.model.clone();
@@ -2552,6 +2617,8 @@ impl App {
             self.render_provider_modal(f, area);
         } else if self.diff_viewer.is_some() {
             self.render_diff_viewer(f, area);
+        } else if self.ps_modal.is_some() {
+            self.render_ps_modal(f, area);
         } else if self.artifact_viewer.is_some() {
             self.render_artifact_viewer(f, area);
         } else if self.artifact_modal.is_some() {
@@ -4199,6 +4266,178 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_ps_key(&mut self, key: KeyEvent) {
+        let Some(ps) = self.ps_modal.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.ps_modal = None;
+            }
+            KeyCode::Up => {
+                if ps.selected > 0 {
+                    ps.selected -= 1;
+                    ps.log_scroll = 0;
+                    if let Some(p) = self.bg_processes.get(ps.selected) {
+                        let _ = self.cmd_tx.send(UiCommand::GetBgLogs(p.id.clone()));
+                    }
+                }
+            }
+            KeyCode::Down => {
+                if ps.selected + 1 < self.bg_processes.len() {
+                    ps.selected += 1;
+                    ps.log_scroll = 0;
+                    if let Some(p) = self.bg_processes.get(ps.selected) {
+                        let _ = self.cmd_tx.send(UiCommand::GetBgLogs(p.id.clone()));
+                    }
+                }
+            }
+            KeyCode::PageUp | KeyCode::Char('k') => {
+                ps.log_scroll = ps.log_scroll.saturating_sub(5);
+            }
+            KeyCode::PageDown | KeyCode::Char('j') => {
+                ps.log_scroll = ps.log_scroll.saturating_add(5);
+            }
+            KeyCode::Char('r') | KeyCode::Enter => {
+                let _ = self.cmd_tx.send(UiCommand::ListBgProcesses);
+                if let Some(p) = self.bg_processes.get(ps.selected) {
+                    let _ = self.cmd_tx.send(UiCommand::GetBgLogs(p.id.clone()));
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('d') => {
+                if let Some(p) = self.bg_processes.get(ps.selected) {
+                    let _ = self.cmd_tx.send(UiCommand::KillBgProcess(p.id.clone()));
+                }
+            }
+            KeyCode::Char('c') => {
+                let _ = self.cmd_tx.send(UiCommand::ClearBgProcesses);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_ps_modal(&self, f: &mut Frame, area: Rect) {
+        let Some(ps) = &self.ps_modal else {
+            return;
+        };
+        f.render_widget(Clear, area);
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(area);
+
+        let running = self.bg_processes.iter().filter(|p| p.running).count();
+        let top = Line::from(Span::styled(
+            format!(
+                " Background Processes ({running} running / {} total)   [↑↓] Select  [j/k] Scroll  [r] Refresh  [x] Kill  [c] Clear done  [Esc] Close",
+                self.bg_processes.len()
+            ),
+            Style::default().fg(Theme::TEXT).bg(Theme::BG_BAR),
+        ));
+        f.render_widget(Paragraph::new(top), rows[0]);
+
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .split(rows[1]);
+
+        let list_items: Vec<ListItem> = if self.bg_processes.is_empty() {
+            vec![ListItem::new(Span::styled(
+                " (no background processes — AI can start one via shell_bg)",
+                Theme::muted(),
+            ))]
+        } else {
+            self.bg_processes
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let sel = i == ps.selected;
+                    let dot = if p.running { "●" } else { "○" };
+                    let color = if p.running {
+                        Theme::OK
+                    } else if p.status_label == "killed" {
+                        Theme::DANGER
+                    } else {
+                        Theme::TEXT_MUTED
+                    };
+                    let bg = if sel {
+                        Color::Rgb(42, 46, 66)
+                    } else {
+                        Theme::BG_MODAL
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!(" {dot} {} ", p.id), Style::default().fg(color).bg(bg)),
+                        Span::styled(
+                            format!("[{}] {} ", p.status_label, p.started_at),
+                            Style::default().fg(Theme::TEXT_MUTED).bg(bg),
+                        ),
+                        Span::styled(
+                            p.command.chars().take(40).collect::<String>(),
+                            Style::default().fg(Theme::TEXT).bg(bg),
+                        ),
+                    ]))
+                })
+                .collect()
+        };
+        f.render_widget(
+            List::new(list_items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Theme::border_focus())
+                    .style(Style::default().bg(Theme::BG_MODAL))
+                    .title(" Processes "),
+            ),
+            body[0],
+        );
+
+        let log_title = if ps.logs_id.is_empty() {
+            " Live Logs ".to_string()
+        } else {
+            format!(" {} [{}] — {} ", ps.logs_id, ps.logs_status, ps.logs_command)
+        };
+        let log_lines: Vec<Line<'static>> = if ps.logs_text.is_empty() {
+            vec![Line::from(Span::styled(" (no output yet)", Theme::muted()))]
+        } else {
+            ps.logs_text
+                .lines()
+                .map(|l| {
+                    let st = if l.starts_with("[stderr]") {
+                        Style::default().fg(Theme::DANGER)
+                    } else {
+                        Theme::text()
+                    };
+                    Line::from(Span::styled(format!(" {l}"), st))
+                })
+                .collect()
+        };
+        let total_logs = log_lines.len();
+        let inner_h = body[1].height.saturating_sub(2) as usize;
+        let max_scroll = total_logs.saturating_sub(inner_h) as u16;
+        let cur_scroll = ps.log_scroll.min(max_scroll);
+        f.render_widget(
+            Paragraph::new(log_lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Theme::border())
+                        .style(Style::default().bg(Theme::BG_MODAL))
+                        .title(log_title),
+                )
+                .scroll((cur_scroll, 0)),
+            body[1],
+        );
+        if total_logs > inner_h {
+            let mut sb_state = ScrollbarState::new(total_logs.saturating_sub(inner_h))
+                .position(cur_scroll as usize);
+            let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("▐")
+                .track_symbol(Some("│"))
+                .thumb_style(Style::default().fg(Color::Rgb(78, 92, 118)))
+                .track_style(Style::default().fg(Color::Rgb(34, 40, 52)));
+            f.render_stateful_widget(sb, body[1], &mut sb_state);
         }
     }
 

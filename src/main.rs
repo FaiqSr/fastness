@@ -4,6 +4,7 @@ mod context;
 mod guard;
 mod llm;
 mod mcp;
+mod proc_mgr;
 mod session;
 mod skills;
 mod tools;

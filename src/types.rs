@@ -270,6 +270,16 @@ pub struct SkillSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct BgProcessSnapshot {
+    pub id: String,
+    pub command: String,
+    pub status_label: String,
+    pub running: bool,
+    pub line_count: usize,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct DiffFileEntry {
     pub path: String,
     pub added: usize,
@@ -368,6 +378,13 @@ pub enum AgentEvent {
         branch: Option<String>,
         dirty_count: usize,
     },
+    BgProcessesUpdated(Vec<BgProcessSnapshot>),
+    BgProcessLogs {
+        id: String,
+        command: String,
+        status_label: String,
+        logs: String,
+    },
     ShellEscapeOutput {
         command: String,
         output: String,
@@ -399,6 +416,10 @@ pub enum UiCommand {
     },
     DeleteSession(String),
     ListArtifacts,
+    ListBgProcesses,
+    GetBgLogs(String),
+    KillBgProcess(String),
+    ClearBgProcesses,
     #[allow(dead_code)]
     ListProviders,
     SelectProvider(String),

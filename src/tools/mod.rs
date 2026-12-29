@@ -242,6 +242,52 @@ impl ToolRegistry {
             ),
             (
                 ToolSchema {
+                    name: "shell_bg".into(),
+                    description: "Start a long-running command in the background (dev server, watcher). Returns process id.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string" }
+                        },
+                        "required": ["command"]
+                    }),
+                },
+                "bg proc",
+                "lazy",
+            ),
+            (
+                ToolSchema {
+                    name: "bg_logs".into(),
+                    description: "Read recent stdout/stderr log lines from a background process id.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "lines": { "type": "integer" }
+                        },
+                        "required": ["id"]
+                    }),
+                },
+                "bg logs",
+                "lazy",
+            ),
+            (
+                ToolSchema {
+                    name: "bg_kill".into(),
+                    description: "Stop/kill a running background process by id.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" }
+                        },
+                        "required": ["id"]
+                    }),
+                },
+                "bg kill",
+                "lazy",
+            ),
+            (
+                ToolSchema {
                     name: "ask_user".into(),
                     description: "Ask the user an interactive multiple-choice question in the terminal UI.".into(),
                     parameters: json!({
@@ -442,7 +488,7 @@ impl ToolRegistry {
     }
 
     pub fn requires_approval(name: &str) -> bool {
-        matches!(name, "shell" | "write_file" | "edit_file")
+        matches!(name, "shell" | "shell_bg" | "write_file" | "edit_file")
     }
 
     pub fn build_diff_preview(name: &str, args: &Value, cwd: &Path) -> Option<String> {
