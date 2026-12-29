@@ -5,8 +5,8 @@ use crate::config::Config;
 use crate::session::{SessionInfo, SessionStore};
 use crate::tools::fs_extra::list_workspace_files;
 use crate::types::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, McpServerStatus, Message, Role, SkillSummary,
-    TokenBreakdown, ToolCard, ToolCardStatus, ToolListItem, UiCommand, UsageStats,
+    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, McpServerStatus, Message, Role,
+    SkillSummary, TokenBreakdown, ToolCard, ToolCardStatus, ToolListItem, UiCommand, UsageStats,
 };
 use crate::ui::markdown::render_markdown;
 use crate::ui::theme::Theme;
@@ -56,11 +56,19 @@ const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
     ("/load", "Load lazy tool(s) or skill(s)", true),
     ("/unload", "Unload lazy tool(s) or `all`", true),
     ("/skills", "List discovered skills", false),
+    ("/use", "Load a skill into context", true),
+    ("/plan", "Create a plan in temp (keeps repo clean)", true),
+    ("/artifact", "Review artifacts (Open / Accept / Decline)", false),
+    ("/diff", "Show colored git diff (0 LLM tokens)", false),
+    ("/status", "Show git status --short (0 LLM tokens)", false),
+    ("/queue", "Manage queued prompts (steer / delete)", false),
+    ("/find", "Search & jump in chat history", true),
     ("/undo", "Revert last write_file / edit_file", false),
     ("/compact", "Summarize history & unload lazy tools", false),
     ("/auto", "Toggle ASK / AUTO mode", false),
     ("/model", "Switch model name", true),
     ("/profile", "Switch named config profile", true),
+    ("/settings", "Model settings (effort, temp, top_p, max_tokens)", false),
     ("/mcp", "Show MCP server statuses", false),
     ("/sessions", "Pick a previous session to resume", false),
     ("/inspector", "Toggle right Inspector panel", false),
@@ -76,6 +84,45 @@ struct SetupState {
     field: usize, // 0=base_url, 1=api_key, 2=model
 }
 
+#[derive(Debug, Clone)]
+struct SettingsState {
+    model: String,
+    reasoning_effort: String, // "" = default, or "low"|"medium"|"high"
+    temperature: String,
+    top_p: String,
+    max_tokens: String,
+    lazy_unload_turns: String,
+    spill_threshold_chars: String,
+    field: usize,
+}
+
+impl SettingsState {
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            model: cfg.model.clone(),
+            reasoning_effort: cfg.reasoning_effort.clone().unwrap_or_default(),
+            temperature: cfg.temperature.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            top_p: cfg.top_p.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            max_tokens: cfg.max_tokens.map(|v| v.to_string()).unwrap_or_default(),
+            lazy_unload_turns: cfg.lazy_unload_turns.to_string(),
+            spill_threshold_chars: cfg.spill_threshold_chars.to_string(),
+            field: 1,
+        }
+    }
+
+    fn field_mut(&mut self, idx: usize) -> &mut String {
+        match idx {
+            0 => &mut self.model,
+            1 => &mut self.reasoning_effort,
+            2 => &mut self.temperature,
+            3 => &mut self.top_p,
+            4 => &mut self.max_tokens,
+            5 => &mut self.lazy_unload_turns,
+            _ => &mut self.spill_threshold_chars,
+        }
+    }
+}
+
 pub struct App {
     pub cwd: PathBuf,
     pub model: String,
@@ -86,6 +133,7 @@ pub struct App {
     pub auto_mode: bool,
     pub show_inspector: bool,
     pub expand_thinking: bool,
+    pub expand_tools: bool,
     pub busy: bool,
     pub spinner_tick: usize,
     cursor_tick: usize,
@@ -93,6 +141,7 @@ pub struct App {
     items: Vec<ChatItem>,
     cached_lines: Vec<Option<Vec<Line<'static>>>>,
     cached_expand_thinking: bool,
+    cached_expand_tools: bool,
     cached_width: usize,
     stream_buf: String,
     reasoning_buf: String,
@@ -123,8 +172,15 @@ pub struct App {
 
     // Overlays
     approval: Option<ApprovalRequest>,
+    ask_user: Option<(AskUserRequest, usize, bool, String)>, // (req, selected_idx, typing_other, custom_text)
     setup: Option<SetupState>,
+    settings_saved: SettingsState,
+    settings_modal: Option<SettingsState>,
     sessions_picker: Option<(Vec<SessionInfo>, usize)>,
+    queue_modal: Option<usize>,
+    artifacts: Vec<(String, String)>, // (title, full_path)
+    artifact_modal: Option<usize>,
+    artifact_viewer: Option<(String, String, u16)>, // (title, content, scroll)
 
     cmd_tx: mpsc::UnboundedSender<UiCommand>,
     evt_rx: mpsc::UnboundedReceiver<AgentEvent>,
@@ -178,13 +234,15 @@ impl App {
             session_id,
             auto_mode,
             show_inspector: true,
-            expand_thinking: false,
+            expand_thinking: true,
+            expand_tools: false,
             busy: false,
             spinner_tick: 0,
             cursor_tick: 0,
             items,
             cached_lines: Vec::new(),
-            cached_expand_thinking: false,
+            cached_expand_thinking: true,
+            cached_expand_tools: false,
             cached_width: 0,
             stream_buf: String::new(),
             reasoning_buf: String::new(),
@@ -206,8 +264,15 @@ impl App {
             skills: Vec::new(),
             mcp_statuses: Vec::new(),
             approval: None,
+            ask_user: None,
             setup,
+            settings_saved: SettingsState::from_config(cfg),
+            settings_modal: None,
             sessions_picker: None,
+            queue_modal: None,
+            artifacts: Vec::new(),
+            artifact_modal: None,
+            artifact_viewer: None,
             cmd_tx,
             evt_rx,
             should_quit: false,
@@ -343,6 +408,7 @@ impl App {
                     args_preview,
                     status: ToolCardStatus::Running,
                     output_preview: String::new(),
+                    full_output: String::new(),
                     spilled_path: None,
                     elapsed_ms: 0,
                 }));
@@ -351,6 +417,7 @@ impl App {
                 id,
                 status,
                 output_preview,
+                full_output,
                 spilled_path,
                 elapsed_ms,
                 ..
@@ -364,6 +431,7 @@ impl App {
                 {
                     card.status = status;
                     card.output_preview = output_preview;
+                    card.full_output = full_output;
                     card.spilled_path = spilled_path;
                     card.elapsed_ms = elapsed_ms;
                     if let Some(slot) = self.cached_lines.get_mut(idx) {
@@ -373,6 +441,9 @@ impl App {
             }
             AgentEvent::ApprovalNeeded(req) => {
                 self.approval = Some(req);
+            }
+            AgentEvent::AskUserNeeded(req) => {
+                self.ask_user = Some((req, 0, false, String::new()));
             }
             AgentEvent::ContextUpdated {
                 breakdown,
@@ -387,6 +458,14 @@ impl App {
             }
             AgentEvent::McpStatusUpdated(statuses) => {
                 self.mcp_statuses = statuses;
+            }
+            AgentEvent::ArtifactReady { path, title } => {
+                if !self.artifacts.iter().any(|(_, p)| p == &path) {
+                    self.artifacts.push((title.clone(), path.clone()));
+                }
+                self.items.push(ChatItem::Notice(format!(
+                    "Artifact ready: {title} — run /artifact to Open, Accept, or Decline"
+                )));
             }
             AgentEvent::SystemNotice(msg) => {
                 self.items.push(ChatItem::Notice(msg));
@@ -473,6 +552,12 @@ impl App {
             return;
         }
 
+        // Toggle expand/collapse all tool call outputs
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
+            self.expand_tools = !self.expand_tools;
+            return;
+        }
+
         // Steer (inject input or next queued prompt right after current tool/step finishes, without killing work)
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
             if self.busy {
@@ -502,15 +587,43 @@ impl App {
             return;
         }
 
+        // 1b. /settings overlay
+        if self.settings_modal.is_some() {
+            self.handle_settings_key(key);
+            return;
+        }
+
         // 2. Approval modal takes priority
         if self.approval.is_some() {
             self.handle_approval_key(key);
             return;
         }
 
+        // 2b. Interactive ask_user dock
+        if self.ask_user.is_some() {
+            self.handle_ask_user_key(key);
+            return;
+        }
+
         // 3. Sessions picker overlay
         if self.sessions_picker.is_some() {
             self.handle_sessions_key(key);
+            return;
+        }
+
+        // 3b. Queue manager overlay
+        if self.queue_modal.is_some() {
+            self.handle_queue_key(key);
+            return;
+        }
+
+        // 3c. Artifact viewer / review modal
+        if self.artifact_viewer.is_some() {
+            self.handle_artifact_viewer_key(key);
+            return;
+        }
+        if self.artifact_modal.is_some() {
+            self.handle_artifact_modal_key(key);
             return;
         }
 
@@ -542,7 +655,46 @@ impl App {
             }
         }
 
-        // 5. Live / slash command popup navigation
+        // 5. Live /use <skill> popup navigation
+        let skill_matches = self.filtered_skill_commands();
+        if !skill_matches.is_empty() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.slash_dismissed = true;
+                    return;
+                }
+                KeyCode::Up => {
+                    self.slash_idx = self.slash_idx.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down => {
+                    if self.slash_idx + 1 < skill_matches.len() {
+                        self.slash_idx += 1;
+                    }
+                    return;
+                }
+                KeyCode::Tab => {
+                    if let Some(sk) = skill_matches.get(self.slash_idx) {
+                        self.input = format!("/use {}", sk.name);
+                        self.cursor_pos = self.input.len();
+                        self.slash_idx = 0;
+                    }
+                    return;
+                }
+                KeyCode::Enter if !key.modifiers.contains(KeyModifiers::ALT) => {
+                    if let Some(sk) = skill_matches.get(self.slash_idx) {
+                        self.input = format!("/use {}", sk.name);
+                        self.cursor_pos = self.input.len();
+                        self.slash_idx = 0;
+                        self.submit_input();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 6. Live / slash command popup navigation
         let slash_matches = self.filtered_slash_commands();
         if !slash_matches.is_empty() {
             match key.code {
@@ -561,11 +713,11 @@ impl App {
                     return;
                 }
                 KeyCode::Tab => {
-                    if let Some(&(cmd, _, takes_arg)) = slash_matches.get(self.slash_idx) {
-                        self.input = if takes_arg {
+                    if let Some((cmd, _, takes_arg)) = slash_matches.get(self.slash_idx) {
+                        self.input = if *takes_arg {
                             format!("{cmd} ")
                         } else {
-                            cmd.to_string()
+                            cmd.clone()
                         };
                         self.cursor_pos = self.input.len();
                         self.slash_idx = 0;
@@ -573,13 +725,13 @@ impl App {
                     return;
                 }
                 KeyCode::Enter if !key.modifiers.contains(KeyModifiers::ALT) => {
-                    if let Some(&(cmd, _, takes_arg)) = slash_matches.get(self.slash_idx) {
-                        if takes_arg {
+                    if let Some((cmd, _, takes_arg)) = slash_matches.get(self.slash_idx) {
+                        if *takes_arg {
                             self.input = format!("{cmd} ");
                             self.cursor_pos = self.input.len();
                             self.slash_idx = 0;
                         } else {
-                            self.input = cmd.to_string();
+                            self.input = cmd.clone();
                             self.cursor_pos = self.input.len();
                             self.slash_idx = 0;
                             self.submit_input();
@@ -776,6 +928,177 @@ impl App {
         }
     }
 
+    fn handle_settings_key(&mut self, key: KeyEvent) {
+        const NUM_FIELDS: usize = 7;
+        let Some(state) = self.settings_modal.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.settings_modal = None;
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                state.field = (state.field + 1) % NUM_FIELDS;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                state.field = (state.field + NUM_FIELDS - 1) % NUM_FIELDS;
+            }
+            KeyCode::Left | KeyCode::Right => {
+                let forward = key.code == KeyCode::Right;
+                match state.field {
+                    1 => {
+                        let choices = ["", "low", "medium", "high"];
+                        let cur = choices
+                            .iter()
+                            .position(|c| *c == state.reasoning_effort.trim())
+                            .unwrap_or(0);
+                        let next = if forward {
+                            (cur + 1) % choices.len()
+                        } else {
+                            (cur + choices.len() - 1) % choices.len()
+                        };
+                        state.reasoning_effort = choices[next].to_string();
+                    }
+                    2 => {
+                        let cur = state.temperature.trim().parse::<f32>().unwrap_or(0.7);
+                        let delta = if forward { 0.1 } else { -0.1 };
+                        let next = (cur + delta).clamp(0.0, 2.0);
+                        state.temperature = format!("{next:.2}");
+                    }
+                    3 => {
+                        let cur = state.top_p.trim().parse::<f32>().unwrap_or(1.0);
+                        let delta = if forward { 0.05 } else { -0.05 };
+                        let next = (cur + delta).clamp(0.05, 1.0);
+                        state.top_p = format!("{next:.2}");
+                    }
+                    5 => {
+                        let cur = state.lazy_unload_turns.trim().parse::<i32>().unwrap_or(4);
+                        let delta = if forward { 1 } else { -1 };
+                        state.lazy_unload_turns = (cur + delta).clamp(0, 50).to_string();
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Backspace => {
+                state.field_mut(state.field).pop();
+            }
+            KeyCode::Char(c) => {
+                state.field_mut(state.field).push(c);
+            }
+            KeyCode::Enter => {
+                let st = state.clone();
+                self.settings_saved = st.clone();
+                self.settings_modal = None;
+                let temperature = st.temperature.trim().parse::<f32>().ok().map(|v| v.clamp(0.0, 2.0));
+                let top_p = st.top_p.trim().parse::<f32>().ok().map(|v| v.clamp(0.0, 1.0));
+                let max_tokens = st.max_tokens.trim().parse::<u32>().ok().filter(|v| *v > 0);
+                let reasoning_effort = {
+                    let s = st.reasoning_effort.trim().to_lowercase();
+                    if s.is_empty() || s == "default" {
+                        None
+                    } else {
+                        Some(s)
+                    }
+                };
+                let lazy_unload_turns = st.lazy_unload_turns.trim().parse::<usize>().unwrap_or(4);
+                let spill_threshold_chars = st
+                    .spill_threshold_chars
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(6000);
+                let _ = self.cmd_tx.send(UiCommand::UpdateModelSettings {
+                    model: st.model,
+                    temperature,
+                    top_p,
+                    max_tokens,
+                    reasoning_effort,
+                    lazy_unload_turns,
+                    spill_threshold_chars,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_ask_user_key(&mut self, key: KeyEvent) {
+        let Some((req, idx, typing_other, custom)) = self.ask_user.as_mut() else {
+            return;
+        };
+        let total = req.options.len() + 1; // last option = Other (custom answer)
+        if *typing_other {
+            match key.code {
+                KeyCode::Esc => {
+                    *typing_other = false;
+                }
+                KeyCode::Enter => {
+                    let id = req.id.clone();
+                    let answer = custom.trim().to_string();
+                    self.ask_user = None;
+                    let _ = self.cmd_tx.send(UiCommand::AskUserResponse {
+                        id,
+                        answer: if answer.is_empty() {
+                            "(empty)".to_string()
+                        } else {
+                            answer
+                        },
+                    });
+                }
+                KeyCode::Backspace => {
+                    custom.pop();
+                }
+                KeyCode::Char(c) => {
+                    custom.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                let id = req.id.clone();
+                self.ask_user = None;
+                let _ = self.cmd_tx.send(UiCommand::AskUserResponse {
+                    id,
+                    answer: "(skipped)".to_string(),
+                });
+            }
+            KeyCode::Up => {
+                *idx = idx.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if *idx + 1 < total {
+                    *idx += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if *idx == req.options.len() {
+                    *typing_other = true;
+                } else if let Some(chosen) = req.options.get(*idx).cloned() {
+                    let id = req.id.clone();
+                    self.ask_user = None;
+                    let _ = self
+                        .cmd_tx
+                        .send(UiCommand::AskUserResponse { id, answer: chosen });
+                }
+            }
+            KeyCode::Char(d) if d.is_ascii_digit() => {
+                if let Some(num) = d.to_digit(10) {
+                    let pick = num.saturating_sub(1) as usize;
+                    if num >= 1 && pick < req.options.len() {
+                        let id = req.id.clone();
+                        let chosen = req.options[pick].clone();
+                        self.ask_user = None;
+                        let _ = self
+                            .cmd_tx
+                            .send(UiCommand::AskUserResponse { id, answer: chosen });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_approval_key(&mut self, key: KeyEvent) {
         let Some(req) = self.approval.as_ref() else {
             return;
@@ -796,6 +1119,168 @@ impl App {
             let id = req.id.clone();
             self.approval = None;
             let _ = self.cmd_tx.send(UiCommand::ApprovalResponse { id, decision: d });
+        }
+    }
+
+    fn handle_artifact_modal_key(&mut self, key: KeyEvent) {
+        let Some(idx) = self.artifact_modal.as_mut() else {
+            return;
+        };
+        if self.artifacts.is_empty() {
+            self.artifact_modal = None;
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.artifact_modal = None;
+            }
+            KeyCode::Up => {
+                *idx = idx.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if *idx + 1 < self.artifacts.len() {
+                    *idx += 1;
+                }
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') | KeyCode::Enter => {
+                let pick = (*idx).min(self.artifacts.len() - 1);
+                let (title, path) = self.artifacts[pick].clone();
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        self.artifact_modal = None;
+                        self.artifact_viewer = Some((title, content, 0));
+                    }
+                    Err(e) => {
+                        self.artifact_modal = None;
+                        self.items.push(ChatItem::Error(format!(
+                            "Failed opening artifact {path}: {e}"
+                        )));
+                    }
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                let pick = (*idx).min(self.artifacts.len() - 1);
+                let (title, path) = self.artifacts[pick].clone();
+                self.artifact_modal = None;
+                let msg = format!("Plan approved ({title} at {path}). Proceed with implementation.");
+                self.items.push(ChatItem::User(format!("Approved plan: {title}")));
+                let _ = self.cmd_tx.send(UiCommand::SendPrompt(msg));
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                let pick = (*idx).min(self.artifacts.len() - 1);
+                let (title, path) = self.artifacts[pick].clone();
+                self.artifact_modal = None;
+                let msg = format!("Plan declined ({title} at {path}). Do NOT implement yet; wait for my feedback or revise the plan.");
+                self.items.push(ChatItem::Notice(format!(
+                    "Declined plan: {title}. Type your feedback below to revise."
+                )));
+                let _ = self.cmd_tx.send(UiCommand::SendPrompt(msg));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_artifact_viewer_key(&mut self, key: KeyEvent) {
+        let Some((title, _content, scroll)) = self.artifact_viewer.as_mut() else {
+            return;
+        };
+        let title_owned = title.clone();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.artifact_viewer = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                *scroll = scroll.saturating_sub(2);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = scroll.saturating_add(2);
+            }
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(10);
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                let path = self
+                    .artifacts
+                    .iter()
+                    .find(|(t, _)| t == &title_owned)
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or_default();
+                self.artifact_viewer = None;
+                let msg = format!(
+                    "Plan approved ({title_owned} at {path}). Proceed with implementation."
+                );
+                self.items
+                    .push(ChatItem::User(format!("Approved plan: {title_owned}")));
+                let _ = self.cmd_tx.send(UiCommand::SendPrompt(msg));
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                let path = self
+                    .artifacts
+                    .iter()
+                    .find(|(t, _)| t == &title_owned)
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or_default();
+                self.artifact_viewer = None;
+                let msg = format!(
+                    "Plan declined ({title_owned} at {path}). Do NOT implement yet; wait for my feedback or revise the plan."
+                );
+                self.items.push(ChatItem::Notice(format!(
+                    "Declined plan: {title_owned}. Type your feedback below to revise."
+                )));
+                let _ = self.cmd_tx.send(UiCommand::SendPrompt(msg));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_queue_key(&mut self, key: KeyEvent) {
+        let Some(idx) = self.queue_modal.as_mut() else {
+            return;
+        };
+        if self.queued_prompts.is_empty() {
+            self.queue_modal = None;
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.queue_modal = None;
+            }
+            KeyCode::Up => {
+                *idx = idx.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if *idx + 1 < self.queued_prompts.len() {
+                    *idx += 1;
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                let remove_i = (*idx).min(self.queued_prompts.len().saturating_sub(1));
+                self.queued_prompts.remove(remove_i);
+                if self.queued_prompts.is_empty() {
+                    self.queue_modal = None;
+                } else {
+                    *idx = remove_i.min(self.queued_prompts.len() - 1);
+                }
+            }
+            KeyCode::Char('s') | KeyCode::Enter => {
+                let pick_i = (*idx).min(self.queued_prompts.len().saturating_sub(1));
+                if let Some(msg) = self.queued_prompts.remove(pick_i) {
+                    self.items.push(ChatItem::User(msg.clone()));
+                    if self.busy {
+                        self.items.push(ChatItem::Notice(
+                            "Steer sent — will enter after current step/tool finishes.".into(),
+                        ));
+                        let _ = self.cmd_tx.send(UiCommand::SteerPrompt(msg));
+                    } else {
+                        let _ = self.cmd_tx.send(UiCommand::SendPrompt(msg));
+                    }
+                }
+                self.queue_modal = None;
+            }
+            _ => {}
         }
     }
 
@@ -938,6 +1423,62 @@ impl App {
             )));
             return;
         }
+        if trimmed == "/settings" {
+            let mut st = self.settings_saved.clone();
+            st.model = self.model.clone();
+            self.settings_modal = Some(st);
+            return;
+        }
+        if trimmed == "/artifact" {
+            if self.artifacts.is_empty() {
+                let _ = self.cmd_tx.send(UiCommand::ListArtifacts);
+            } else {
+                self.artifact_modal = Some(0);
+            }
+            return;
+        }
+        if trimmed == "/queue" {
+            if self.queued_prompts.is_empty() {
+                self.items
+                    .push(ChatItem::Notice("Queue is empty.".into()));
+            } else {
+                self.queue_modal = Some(0);
+            }
+            return;
+        }
+        if let Some(query) = trimmed.strip_prefix("/find ") {
+            let q = query.trim().to_lowercase();
+            if q.is_empty() {
+                return;
+            }
+            let mut row = 0usize;
+            let mut hits = 0usize;
+            let mut first_row: Option<usize> = None;
+            for cached in self.cached_lines.iter().flatten() {
+                for line in cached {
+                    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    if plain.to_lowercase().contains(&q) {
+                        hits += 1;
+                        if first_row.is_none() {
+                            first_row = Some(row);
+                        }
+                    }
+                    row += 1;
+                }
+            }
+            if let Some(target_row) = first_row {
+                self.auto_scroll = false;
+                self.scroll_offset = (target_row.saturating_sub(2) as u16).min(self.max_scroll);
+                self.items.push(ChatItem::Notice(format!(
+                    "Found {hits} matching line(s) for '{query}' (jumped to first match)."
+                )));
+            } else {
+                self.items.push(ChatItem::Notice(format!(
+                    "No matches for '{query}' in chat history."
+                )));
+            }
+            return;
+        }
         if trimmed == "/sessions" {
             match SessionStore::list_sessions() {
                 Ok(list) if !list.is_empty() => {
@@ -953,6 +1494,13 @@ impl App {
             return;
         }
         if trimmed.starts_with('/') {
+            // Show `/plan ...` and `/<skill> ...` in chat as user bubbles
+            if let Some((cmd_part, _rest)) = trimmed.split_once(' ') {
+                let maybe_skill = cmd_part.trim_start_matches('/');
+                if cmd_part == "/plan" || self.skills.iter().any(|s| s.name == maybe_skill) {
+                    self.items.push(ChatItem::User(trimmed.clone()));
+                }
+            }
             let _ = self.cmd_tx.send(UiCommand::SlashCommand(trimmed));
             return;
         }
@@ -972,21 +1520,21 @@ impl App {
 
     fn render(&mut self, f: &mut Frame) {
         let area = f.area();
-        let approval_height = self
-            .approval
-            .as_ref()
-            .map(|req| {
-                let mut h = 5u16; // borders + tool + target + options
-                if req.danger_reason.is_some() {
-                    h += 2;
-                }
-                if let Some(diff) = &req.diff_preview {
-                    let dl = diff.lines().count().min(10) as u16;
-                    h += dl + 2;
-                }
-                h.min(area.height.saturating_sub(10).max(5))
-            })
-            .unwrap_or(0);
+        let approval_height = if let Some(req) = &self.approval {
+            let mut h = 5u16; // borders + tool + target + options
+            if req.danger_reason.is_some() {
+                h += 2;
+            }
+            if let Some(diff) = &req.diff_preview {
+                let dl = diff.lines().count().min(10) as u16;
+                h += dl + 2;
+            }
+            h.min(area.height.saturating_sub(10).max(5))
+        } else if let Some((req, _, _, _)) = &self.ask_user {
+            (req.options.len() as u16 + 6).min(area.height.saturating_sub(10).max(6))
+        } else {
+            0
+        };
 
         let outer = Layout::default()
             .direction(Direction::Vertical)
@@ -1014,17 +1562,21 @@ impl App {
             self.render_chat(f, outer[1]);
         }
 
-        // Inline approval dock directly above the input box (not a centered modal)
+        // Inline approval or interactive ask_user dock directly above the input box
         if let Some(req) = &self.approval {
             self.render_approval_panel(f, outer[2], req.clone());
+        } else if self.ask_user.is_some() {
+            self.render_ask_user_panel(f, outer[2]);
         }
 
         self.render_input(f, outer[3]);
         self.render_footer(f, outer[4]);
 
-        // Autocomplete / live slash popup
+        // Autocomplete / live /use <skill> / live slash popup
         if !self.completions.is_empty() {
             self.render_completions(f, outer[3]);
+        } else if !self.filtered_skill_commands().is_empty() {
+            self.render_skill_menu(f, outer[3]);
         } else if !self.filtered_slash_commands().is_empty() {
             self.render_slash_menu(f, outer[3]);
         }
@@ -1032,6 +1584,14 @@ impl App {
         // Other modals
         if self.setup.is_some() {
             self.render_setup_modal(f, area);
+        } else if self.settings_modal.is_some() {
+            self.render_settings_modal(f, area);
+        } else if self.artifact_viewer.is_some() {
+            self.render_artifact_viewer(f, area);
+        } else if self.artifact_modal.is_some() {
+            self.render_artifact_modal(f, area);
+        } else if self.queue_modal.is_some() {
+            self.render_queue_modal(f, area);
         } else if self.sessions_picker.is_some() {
             self.render_sessions_modal(f, area);
         }
@@ -1089,9 +1649,13 @@ impl App {
         let inner_width = area.width.saturating_sub(2).max(1) as usize;
         let inner_height = area.height.saturating_sub(2) as usize;
 
-        if self.cached_expand_thinking != self.expand_thinking || self.cached_width != inner_width {
+        if self.cached_expand_thinking != self.expand_thinking
+            || self.cached_expand_tools != self.expand_tools
+            || self.cached_width != inner_width
+        {
             self.cached_lines.clear();
             self.cached_expand_thinking = self.expand_thinking;
+            self.cached_expand_tools = self.expand_tools;
             self.cached_width = inner_width;
         }
         if self.cached_lines.len() > self.items.len() {
@@ -1167,46 +1731,139 @@ impl App {
                         item_lines.extend(render_markdown(content, "  "));
                     }
                     ChatItem::Tool(card) => {
-                        let (icon, color) = match card.status {
-                            ToolCardStatus::Running => ("◌", Theme::WARN),
-                            ToolCardStatus::Done => ("✓", Theme::OK),
-                            ToolCardStatus::Error => ("✗", Theme::DANGER),
-                            ToolCardStatus::Denied => ("⊘", Theme::WARN),
+                        let (icon, status_label, color) = match card.status {
+                            ToolCardStatus::Running => ("◌", "running", Theme::WARN),
+                            ToolCardStatus::Done => ("✓", "ok", Theme::OK),
+                            ToolCardStatus::Error => ("✗", "error", Theme::DANGER),
+                            ToolCardStatus::Denied => ("⊘", "denied", Theme::WARN),
                         };
-                        let elapsed = if card.elapsed_ms > 0 {
-                            format!(" {}ms", card.elapsed_ms)
+                        let tool_label = match card.name.as_str() {
+                            "shell" => "Shell",
+                            "read_file" => "Read",
+                            "write_file" => "Write",
+                            "edit_file" => "Edit",
+                            "search_files" => "Search",
+                            "web_search" => "Web Search",
+                            "web_fetch" => "Web Fetch",
+                            "load_tools" => "Load",
+                            "browser_open" => "Browser Open",
+                            "browser_click" => "Browser Click",
+                            "browser_type" => "Browser Type",
+                            "browser_eval" => "Browser Eval",
+                            "ask_user" => "Question",
+                            other => other,
+                        };
+                        let elapsed = if card.elapsed_ms >= 1000 {
+                            format!(" · {:.2}s", card.elapsed_ms as f64 / 1000.0)
+                        } else if card.elapsed_ms > 0 {
+                            format!(" · {}ms", card.elapsed_ms)
                         } else {
                             String::new()
                         };
+
+                        let box_w = inner_width.saturating_sub(4).max(24);
+                        let content_w = box_w.saturating_sub(4); // "│ " + " │"
+                        let bstyle = Style::default().fg(Theme::BORDER).bg(Theme::BG_CARD);
+
+                        let header_text = format!(" {icon} {tool_label} [{status_label}{elapsed}] ");
+                        let header_len = header_text.chars().count();
+                        let fill = box_w.saturating_sub(header_len + 3);
                         item_lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled("╭─", bstyle),
                             Span::styled(
-                                format!("  {icon} "),
-                                Style::default().fg(color).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                card.name.clone(),
+                                format!(" {icon} {tool_label} "),
                                 Style::default()
                                     .fg(color)
                                     .bg(Theme::BG_CARD)
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
-                                format!(" {}{elapsed}", card.args_preview),
+                                format!("[{status_label}{elapsed}] "),
                                 Style::default().fg(Theme::TEXT_MUTED).bg(Theme::BG_CARD),
                             ),
+                            Span::styled(format!("{}╮", "─".repeat(fill)), bstyle),
                         ]));
-                        if !card.output_preview.is_empty() {
-                            item_lines.push(Line::from(Span::styled(
-                                format!("    {}", card.output_preview),
-                                Theme::muted(),
-                            )));
+
+                        let push_box_row = |target: &mut Vec<Line<'static>>, text: &str, style: Style| {
+                            let clipped: String = if text.chars().count() > content_w {
+                                let mut s: String = text.chars().take(content_w.saturating_sub(1)).collect();
+                                s.push('…');
+                                s
+                            } else {
+                                text.to_string()
+                            };
+                            let pad = content_w.saturating_sub(clipped.chars().count());
+                            let row_style = if style.bg.is_none() {
+                                style.bg(Theme::BG_CARD)
+                            } else {
+                                style
+                            };
+                            let pad_style = Style::default().bg(row_style.bg.unwrap_or(Theme::BG_CARD));
+                            target.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled("│ ", bstyle),
+                                Span::styled(clipped, row_style),
+                                Span::styled(" ".repeat(pad), pad_style),
+                                Span::styled(" │", bstyle),
+                            ]));
+                        };
+
+                        if !card.args_preview.is_empty() {
+                            push_box_row(
+                                &mut item_lines,
+                                &card.args_preview,
+                                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                            );
+                        }
+                        let display_output = if self.expand_tools && !card.full_output.is_empty() {
+                            card.full_output.as_str()
+                        } else {
+                            card.output_preview.as_str()
+                        };
+                        if !display_output.is_empty() {
+                            item_lines.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(format!("├{}┤", "─".repeat(box_w.saturating_sub(2))), bstyle),
+                            ]));
+                            for ol in display_output.lines() {
+                                let (line_text, st) = if !self.expand_tools && ol.starts_with('…') {
+                                    (
+                                        format!("{ol} — Ctrl+O to expand"),
+                                        Style::default()
+                                            .fg(Theme::ACCENT)
+                                            .add_modifier(Modifier::ITALIC),
+                                    )
+                                } else if ol.starts_with('+') && !ol.starts_with("+++") {
+                                    (
+                                        ol.to_string(),
+                                        Style::default().fg(Theme::OK).bg(Color::Rgb(20, 42, 30)),
+                                    )
+                                } else if ol.starts_with('-') && !ol.starts_with("---") {
+                                    (
+                                        ol.to_string(),
+                                        Style::default().fg(Theme::DANGER).bg(Color::Rgb(46, 22, 26)),
+                                    )
+                                } else if ol.starts_with("@@") {
+                                    (ol.to_string(), Style::default().fg(Theme::ACCENT))
+                                } else {
+                                    (ol.to_string(), Theme::muted())
+                                };
+                                push_box_row(&mut item_lines, &line_text, st);
+                            }
                         }
                         if let Some(sp) = &card.spilled_path {
-                            item_lines.push(Line::from(Span::styled(
-                                format!("    ↳ full output spilled: {sp}"),
+                            push_box_row(
+                                &mut item_lines,
+                                &format!("full output saved: {sp}"),
                                 Style::default().fg(Theme::WARN),
-                            )));
+                            );
                         }
+
+                        item_lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))), bstyle),
+                        ]));
                     }
                     ChatItem::ShellEscape {
                         command,
@@ -1222,10 +1879,24 @@ impl App {
                             ),
                             Span::styled(command.clone(), Style::default().fg(Color::White)),
                         ]));
-                        for ol in output.lines().take(20) {
+                        for ol in output.lines().take(60) {
+                            let st = if ol.starts_with('+') && !ol.starts_with("+++") {
+                                Style::default().fg(Theme::OK).bg(Color::Rgb(20, 42, 30))
+                            } else if ol.starts_with('-') && !ol.starts_with("---") {
+                                Style::default().fg(Theme::DANGER).bg(Color::Rgb(46, 22, 26))
+                            } else if ol.starts_with("@@") {
+                                Style::default().fg(Theme::ACCENT)
+                            } else if ol.starts_with("diff ")
+                                || ol.starts_with("+++ ")
+                                || ol.starts_with("--- ")
+                            {
+                                Theme::text().add_modifier(Modifier::BOLD)
+                            } else {
+                                Theme::muted()
+                            };
                             item_lines.push(Line::from(Span::styled(
                                 format!("  {ol}"),
-                                Theme::muted(),
+                                st,
                             )));
                         }
                     }
@@ -1281,14 +1952,33 @@ impl App {
 
         // Live streaming block (pre-wrapped only for the active message)
         let mut live_lines: Vec<Line<'static>> = Vec::new();
-        if !self.reasoning_buf.is_empty() && self.stream_buf.is_empty() {
-            let l = Line::from(Span::styled(
-                format!("  ◌ thinking ({} chars)...", self.reasoning_buf.chars().count()),
-                Style::default()
-                    .fg(Theme::REASONING)
-                    .add_modifier(Modifier::ITALIC),
-            ));
-            live_lines.extend(wrap_line_styled(l, inner_width));
+        if !self.reasoning_buf.is_empty() {
+            if self.expand_thinking {
+                live_lines.push(Line::from(Span::styled(
+                    "  ▾ thinking…",
+                    Style::default()
+                        .fg(Theme::REASONING)
+                        .add_modifier(Modifier::ITALIC),
+                )));
+                for rl in self.reasoning_buf.lines() {
+                    let l = Line::from(Span::styled(
+                        format!("    {rl}"),
+                        Style::default().fg(Theme::REASONING),
+                    ));
+                    live_lines.extend(wrap_line_styled(l, inner_width));
+                }
+            } else if self.stream_buf.is_empty() {
+                let l = Line::from(Span::styled(
+                    format!(
+                        "  ◌ thinking ({} chars — Ctrl+T to view live)…",
+                        self.reasoning_buf.chars().count()
+                    ),
+                    Style::default()
+                        .fg(Theme::REASONING)
+                        .add_modifier(Modifier::ITALIC),
+                ));
+                live_lines.extend(wrap_line_styled(l, inner_width));
+            }
         }
         if !self.stream_buf.is_empty() {
             for l in render_markdown(&self.stream_buf, "  ") {
@@ -1500,7 +2190,12 @@ impl App {
             " Message (!cmd for shell · @file to mention · /help) ".to_string()
         };
         let show_cursor = self.approval.is_none()
+            && self.ask_user.is_none()
             && self.setup.is_none()
+            && self.settings_modal.is_none()
+            && self.artifact_modal.is_none()
+            && self.artifact_viewer.is_none()
+            && self.queue_modal.is_none()
             && self.sessions_picker.is_none()
             && (self.cursor_tick / 6) % 2 == 0;
         let pos = self.cursor_pos.min(self.input.len());
@@ -1557,6 +2252,8 @@ impl App {
             Span::styled(" newline · ", Theme::muted()),
             Span::styled("Tab", Theme::accent_bold()),
             Span::styled(" @complete/inspector · ", Theme::muted()),
+            Span::styled("Ctrl+O", Theme::accent_bold()),
+            Span::styled(" tools · ", Theme::muted()),
             Span::styled("Ctrl+T", Theme::accent_bold()),
             Span::styled(" thinking · ", Theme::muted()),
             Span::styled("Ctrl+F", Theme::accent_bold()),
@@ -1569,22 +2266,41 @@ impl App {
         f.render_widget(Paragraph::new(line).style(Style::default().bg(Theme::BG_BAR)), area);
     }
 
-    fn filtered_slash_commands(&self) -> Vec<(&'static str, &'static str, bool)> {
+    fn filtered_slash_commands(&self) -> Vec<(String, String, bool)> {
         if self.slash_dismissed || !self.input.starts_with('/') || self.input.contains(' ') {
             return vec![];
         }
         let q = self.input.to_lowercase();
-        SLASH_COMMANDS
+        let mut out: Vec<(String, String, bool)> = SLASH_COMMANDS
             .iter()
-            .copied()
             .filter(|(cmd, _, _)| cmd.starts_with(&q))
-            .collect()
+            .map(|(cmd, desc, takes_arg)| ((*cmd).to_string(), (*desc).to_string(), *takes_arg))
+            .collect();
+
+        // Also expose installed skills directly as /<skill-name> when typing a prefix
+        let skill_q = q.trim_start_matches('/');
+        if !skill_q.is_empty() {
+            for sk in &self.skills {
+                let slash_name = format!("/{}", sk.name);
+                if sk.name.to_lowercase().contains(skill_q)
+                    && !out.iter().any(|(c, _, _)| c == &slash_name)
+                {
+                    let label = if sk.loaded {
+                        "Skill (active)".to_string()
+                    } else {
+                        "Skill (load on demand)".to_string()
+                    };
+                    out.push((slash_name, label, false));
+                }
+            }
+        }
+        out
     }
 
     fn render_slash_menu(&self, f: &mut Frame, input_area: Rect) {
         let matches = self.filtered_slash_commands();
-        let h = (matches.len() as u16 + 2).min(12);
-        let max_w = input_area.width.saturating_sub(4).min(62);
+        let h = (matches.len() as u16 + 2).min(input_area.y.saturating_sub(1).max(3));
+        let max_w = input_area.width.saturating_sub(4).min(64);
         let rect = Rect {
             x: input_area.x + 2,
             y: input_area.y.saturating_sub(h),
@@ -1602,7 +2318,7 @@ impl App {
             .map(|(i, (cmd, desc, takes_arg))| {
                 let is_sel = i == selected;
                 let suffix = if *takes_arg { " <arg>" } else { "" };
-                let label = format!(" {:<18} ", format!("{cmd}{suffix}"));
+                let label = format!(" {:<20} ", format!("{cmd}{suffix}"));
                 if is_sel {
                     ListItem::new(Line::from(vec![
                         Span::styled(
@@ -1618,9 +2334,16 @@ impl App {
                         ),
                     ]))
                 } else {
+                    let cmd_style = if desc.starts_with("Skill ") {
+                        Style::default()
+                            .fg(Theme::REASONING)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Theme::accent_bold()
+                    };
                     ListItem::new(Line::from(vec![
-                        Span::styled(label, Theme::accent_bold()),
-                        Span::styled((*desc).to_string(), Theme::muted()),
+                        Span::styled(label, cmd_style),
+                        Span::styled(desc.clone(), Theme::muted()),
                     ]))
                 }
             })
@@ -1668,6 +2391,84 @@ impl App {
                     .style(Style::default().bg(Theme::BG_MODAL))
                     .title(" @file "),
             ),
+            rect,
+        );
+    }
+
+    fn render_ask_user_panel(&self, f: &mut Frame, rect: Rect) {
+        let Some((req, selected, typing_other, custom)) = &self.ask_user else {
+            return;
+        };
+        f.render_widget(Clear, rect);
+
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled(" ? ", Theme::accent_bold()),
+                Span::styled(
+                    req.question.clone(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::raw(""),
+        ];
+
+        for (i, opt) in req.options.iter().enumerate() {
+            let is_sel = i == *selected && !*typing_other;
+            let prefix = if is_sel { " ▸ " } else { "   " };
+            let st = if is_sel {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Theme::ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Theme::text()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{prefix}{}. {opt} ", i + 1),
+                st,
+            )));
+        }
+
+        let other_idx = req.options.len();
+        let is_other_sel = *selected == other_idx;
+        if *typing_other {
+            lines.push(Line::from(vec![
+                Span::styled(" ▸ Other: ", Theme::accent_bold()),
+                Span::styled(format!("{custom}|"), Style::default().fg(Color::White)),
+            ]));
+        } else {
+            let st = if is_other_sel {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Theme::ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Theme::muted()
+            };
+            lines.push(Line::from(Span::styled(
+                format!(" {} Other (type custom answer) ", if is_other_sel { "▸" } else { " " }),
+                st,
+            )));
+        }
+
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            " [↑↓ / 1–9] Select   [Enter] Submit   [Esc] Skip ",
+            Theme::muted(),
+        )));
+
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Theme::border_focus())
+                        .style(Style::default().bg(Theme::BG_CARD))
+                        .title(" AI Question "),
+                )
+                .wrap(Wrap { trim: false }),
             rect,
         );
     }
@@ -1738,6 +2539,75 @@ impl App {
         f.render_widget(panel, rect);
     }
 
+    fn render_settings_modal(&self, f: &mut Frame, area: Rect) {
+        let Some(state) = &self.settings_modal else {
+            return;
+        };
+        let rect = centered_rect(area, 68.min(area.width.saturating_sub(4)), 14);
+        f.render_widget(Clear, rect);
+
+        let display_val = |v: &str| {
+            if v.trim().is_empty() {
+                "(default — omitted)".to_string()
+            } else {
+                v.to_string()
+            }
+        };
+
+        let row = |idx: usize, label: &str, val: String, hint: &str| {
+            let active = state.field == idx;
+            let prefix = if active { "▸ " } else { "  " };
+            let st = if active {
+                Theme::accent_bold()
+            } else {
+                Theme::text()
+            };
+            Line::from(vec![
+                Span::styled(format!("{prefix}{label:<18}: "), st),
+                Span::styled(
+                    format!("{val:<22}"),
+                    if active {
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                    } else {
+                        Theme::muted()
+                    },
+                ),
+                Span::styled(hint.to_string(), Theme::muted()),
+            ])
+        };
+
+        let lines = vec![
+            Line::from(Span::styled(
+                " Model & generation parameters (saved to ~/.config/fastness/config.toml)",
+                Theme::muted(),
+            )),
+            Line::raw(""),
+            row(0, "Model", state.model.clone(), "type"),
+            row(1, "Reasoning Effort", display_val(&state.reasoning_effort), "←/→ low|medium|high"),
+            row(2, "Temperature", display_val(&state.temperature), "←/→ 0.0–2.0"),
+            row(3, "Top P", display_val(&state.top_p), "←/→ 0.05–1.0"),
+            row(4, "Max Tokens", display_val(&state.max_tokens), "type"),
+            row(5, "Lazy Unload Turns", state.lazy_unload_turns.clone(), "←/→ 0=never"),
+            row(6, "Spill Threshold", state.spill_threshold_chars.clone(), "chars"),
+            Line::raw(""),
+            Line::from(Span::styled(
+                " [↑↓/Tab] Field   [←→] Adjust   [Enter] Save & apply   [Esc] Cancel",
+                Theme::accent_bold(),
+            )),
+        ];
+
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Theme::border_focus())
+                    .style(Style::default().bg(Theme::BG_MODAL))
+                    .title(" /settings — Model Settings "),
+            ),
+            rect,
+        );
+    }
+
     fn render_setup_modal(&self, f: &mut Frame, area: Rect) {
         let Some(state) = &self.setup else {
             return;
@@ -1784,6 +2654,150 @@ impl App {
                     .border_style(Theme::border_focus())
                     .style(Style::default().bg(Theme::BG_MODAL))
                     .title(" fastness First-Run Setup "),
+            ),
+            rect,
+        );
+    }
+
+    fn filtered_skill_commands(&self) -> Vec<&SkillSummary> {
+        if self.slash_dismissed {
+            return vec![];
+        }
+        let Some(rest) = self.input.strip_prefix("/use ") else {
+            return vec![];
+        };
+        let q = rest.trim().to_lowercase();
+        self.skills
+            .iter()
+            .filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q))
+            .take(15)
+            .collect()
+    }
+
+    fn render_skill_menu(&self, f: &mut Frame, input_area: Rect) {
+        let matches = self.filtered_skill_commands();
+        let h = (matches.len() as u16 + 2).min(input_area.y.saturating_sub(1).max(3));
+        let max_w = input_area.width.saturating_sub(4).min(56);
+        let rect = Rect {
+            x: input_area.x + 2,
+            y: input_area.y.saturating_sub(h),
+            width: max_w,
+            height: h,
+        };
+        f.render_widget(Clear, rect);
+        let selected = self.slash_idx.min(matches.len().saturating_sub(1));
+        let scroll_start = selected.saturating_sub((h.saturating_sub(3)) as usize);
+        let items: Vec<ListItem> = matches
+            .iter()
+            .enumerate()
+            .skip(scroll_start)
+            .map(|(i, sk)| {
+                let mark = if sk.loaded { "●" } else { "○" };
+                let label = format!(" {mark} {} ", sk.name);
+                if i == selected {
+                    ListItem::new(Span::styled(
+                        label,
+                        Style::default().fg(Color::Black).bg(Theme::ACCENT),
+                    ))
+                } else {
+                    ListItem::new(Span::styled(label, Theme::text()))
+                }
+            })
+            .collect();
+        f.render_widget(
+            List::new(items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Theme::border_focus())
+                    .style(Style::default().bg(Theme::BG_MODAL))
+                    .title(" /use <skill> (↑↓ · Tab/Enter load · Esc close) "),
+            ),
+            rect,
+        );
+    }
+
+    fn render_artifact_modal(&self, f: &mut Frame, area: Rect) {
+        let Some(selected) = self.artifact_modal else {
+            return;
+        };
+        let rect = centered_rect(area, 76.min(area.width.saturating_sub(4)), 14);
+        f.render_widget(Clear, rect);
+        let items: Vec<ListItem> = self
+            .artifacts
+            .iter()
+            .enumerate()
+            .map(|(i, (title, path))| {
+                let st = if i == selected {
+                    Style::default().fg(Color::Black).bg(Theme::ACCENT)
+                } else {
+                    Theme::text()
+                };
+                ListItem::new(Span::styled(format!(" {title}  ({path}) "), st))
+            })
+            .collect();
+        f.render_widget(
+            List::new(items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Theme::border_focus())
+                    .style(Style::default().bg(Theme::BG_MODAL))
+                    .title(" /artifact — [O/Enter] Open  [A] Accept  [D] Decline  [Esc] Close "),
+            ),
+            rect,
+        );
+    }
+
+    fn render_artifact_viewer(&self, f: &mut Frame, area: Rect) {
+        let Some((title, content, scroll)) = &self.artifact_viewer else {
+            return;
+        };
+        let w = (area.width * 88 / 100).max(50).min(area.width.saturating_sub(4));
+        let h = (area.height * 82 / 100).max(12).min(area.height.saturating_sub(4));
+        let rect = centered_rect(area, w, h);
+        f.render_widget(Clear, rect);
+        let rendered = render_markdown(content, " ");
+        let p = Paragraph::new(rendered)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Theme::border_focus())
+                    .style(Style::default().bg(Theme::BG_MODAL))
+                    .title(format!(
+                        " {title} — [↑↓/PgUp/Dn] Scroll  [A] Accept  [D] Decline  [Esc] Close "
+                    )),
+            )
+            .wrap(Wrap { trim: false })
+            .scroll((*scroll, 0));
+        f.render_widget(p, rect);
+    }
+
+    fn render_queue_modal(&self, f: &mut Frame, area: Rect) {
+        let Some(selected) = self.queue_modal else {
+            return;
+        };
+        let rect = centered_rect(area, 72.min(area.width.saturating_sub(4)), 14);
+        f.render_widget(Clear, rect);
+        let items: Vec<ListItem> = self
+            .queued_prompts
+            .iter()
+            .enumerate()
+            .map(|(i, msg)| {
+                let preview: String = msg.chars().take(58).collect();
+                let st = if i == selected {
+                    Style::default().fg(Color::Black).bg(Theme::ACCENT)
+                } else {
+                    Theme::text()
+                };
+                ListItem::new(Span::styled(format!(" #{:<2} {preview}", i + 1), st))
+            })
+            .collect();
+        f.render_widget(
+            List::new(items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Theme::border_focus())
+                    .style(Style::default().bg(Theme::BG_MODAL))
+                    .title(" Queue ([s/Enter] steer · [d/Del] remove · [Esc] close) "),
             ),
             rect,
         );

@@ -221,12 +221,20 @@ pub struct ApprovalRequest {
 }
 
 #[derive(Debug, Clone)]
+pub struct AskUserRequest {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ToolCard {
     pub id: String,
     pub name: String,
     pub args_preview: String,
     pub status: ToolCardStatus,
     pub output_preview: String,
+    pub full_output: String,
     pub spilled_path: Option<String>,
     pub elapsed_ms: u64,
 }
@@ -253,14 +261,11 @@ pub struct ToolListItem {
     pub hint: String,
     pub group: String, // "core", "lazy", "browser", "mcp:<name>"
     pub active: bool,
-    pub last_used_turn: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SkillSummary {
     pub name: String,
-    pub description: String,
-    pub path: String,
     pub loaded: bool,
 }
 
@@ -280,13 +285,14 @@ pub enum AgentEvent {
     },
     ToolFinished {
         id: String,
-        name: String,
         status: ToolCardStatus,
         output_preview: String,
+        full_output: String,
         spilled_path: Option<String>,
         elapsed_ms: u64,
     },
     ApprovalNeeded(ApprovalRequest),
+    AskUserNeeded(AskUserRequest),
     ContextUpdated {
         breakdown: TokenBreakdown,
         usage: UsageStats,
@@ -294,6 +300,10 @@ pub enum AgentEvent {
         skills: Vec<SkillSummary>,
     },
     McpStatusUpdated(Vec<McpServerStatus>),
+    ArtifactReady {
+        path: String,
+        title: String,
+    },
     SystemNotice(String),
     Error(String),
     TurnFinished,
@@ -328,11 +338,25 @@ pub enum UiCommand {
         id: String,
         decision: ApprovalDecision,
     },
+    AskUserResponse {
+        id: String,
+        answer: String,
+    },
     CancelTurn,
     LoadSession(String),
+    ListArtifacts,
     UpdateConfig {
         base_url: String,
         api_key: String,
         model: String,
+    },
+    UpdateModelSettings {
+        model: String,
+        temperature: Option<f32>,
+        top_p: Option<f32>,
+        max_tokens: Option<u32>,
+        reasoning_effort: Option<String>,
+        lazy_unload_turns: usize,
+        spill_threshold_chars: usize,
     },
 }

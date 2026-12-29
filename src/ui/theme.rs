@@ -15,7 +15,7 @@ impl Theme {
     pub const OK: Color = Color::Rgb(74, 222, 128);
     pub const WARN: Color = Color::Rgb(251, 191, 36);
     pub const DANGER: Color = Color::Rgb(248, 113, 113);
-    pub const REASONING: Color = Color::Rgb(167, 139, 250);
+    pub const REASONING: Color = Color::Rgb(108, 102, 138);
 
     pub fn border() -> Style {
         Style::default().fg(Self::BORDER)

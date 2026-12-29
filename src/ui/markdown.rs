@@ -17,15 +17,25 @@ fn theme_set() -> &'static ThemeSet {
     THEME_SET.get_or_init(ThemeSet::load_defaults)
 }
 
-/// Render markdown text into styled `ratatui` Lines with `syntect` syntax highlighting.
+/// Render markdown text into styled `ratatui` Lines with `syntect` syntax highlighting
+/// and aligned Unicode box-drawing tables.
 pub fn render_markdown(md: &str, prefix: &str) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut in_code = false;
     let mut code_lang = String::new();
     let mut code_buf = Vec::new();
+    let mut table_buf: Vec<&str> = Vec::new();
+
+    let flush_table = |out: &mut Vec<Line<'static>>, buf: &mut Vec<&str>| {
+        if !buf.is_empty() {
+            out.extend(render_table_block(buf, prefix));
+            buf.clear();
+        }
+    };
 
     for raw in md.lines() {
         if let Some(fence) = raw.trim_start().strip_prefix("```") {
+            flush_table(&mut lines, &mut table_buf);
             if in_code {
                 lines.extend(render_code_block(&code_buf, &code_lang, prefix));
                 code_buf.clear();
@@ -41,6 +51,14 @@ pub fn render_markdown(md: &str, prefix: &str) -> Vec<Line<'static>> {
         if in_code {
             code_buf.push(raw.to_string());
             continue;
+        }
+
+        let trimmed = raw.trim();
+        if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 3 {
+            table_buf.push(trimmed);
+            continue;
+        } else {
+            flush_table(&mut lines, &mut table_buf);
         }
 
         if let Some(h) = raw.strip_prefix("### ") {
@@ -90,11 +108,108 @@ pub fn render_markdown(md: &str, prefix: &str) -> Vec<Line<'static>> {
         }
     }
 
+    flush_table(&mut lines, &mut table_buf);
     if in_code && !code_buf.is_empty() {
         lines.extend(render_code_block(&code_buf, &code_lang, prefix));
     }
 
     lines
+}
+
+fn is_separator_row(row: &str) -> bool {
+    let inner = row.trim_matches('|');
+    !inner.is_empty()
+        && inner
+            .split('|')
+            .all(|cell| {
+                let c = cell.trim();
+                !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+            })
+}
+
+fn split_table_cells(row: &str) -> Vec<String> {
+    row.trim_matches('|')
+        .split('|')
+        .map(|c| c.trim().to_string())
+        .collect()
+}
+
+fn cell_display_width(text: &str) -> usize {
+    // Strip markdown inline tokens (` and **) for accurate column alignment
+    let clean = text.replace('`', "").replace("**", "");
+    clean
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+fn render_table_block(rows: &[&str], prefix: &str) -> Vec<Line<'static>> {
+    let mut parsed: Vec<(Vec<String>, bool)> = Vec::new(); // (cells, is_header)
+    let mut has_header_sep = false;
+    for (idx, r) in rows.iter().enumerate() {
+        if is_separator_row(r) {
+            if idx == 1 && !parsed.is_empty() {
+                parsed[0].1 = true;
+                has_header_sep = true;
+            }
+            continue;
+        }
+        parsed.push((split_table_cells(r), false));
+    }
+    if parsed.is_empty() {
+        return Vec::new();
+    }
+
+    let cols = parsed.iter().map(|(r, _)| r.len()).max().unwrap_or(1);
+    let mut widths = vec![0usize; cols];
+    for (cells, _) in &parsed {
+        for (i, cell) in cells.iter().enumerate() {
+            widths[i] = widths[i].max(cell_display_width(cell));
+        }
+    }
+
+    let bstyle = Style::default().fg(Theme::BORDER);
+    let make_border = |left: &str, mid: &str, right: &str| {
+        let segs: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+        Line::from(vec![
+            Span::raw(prefix.to_string()),
+            Span::styled(format!("{left}{}{right}", segs.join(mid)), bstyle),
+        ])
+    };
+
+    let mut out = Vec::new();
+    out.push(make_border("┌", "┬", "┐"));
+
+    for (ri, (cells, is_header)) in parsed.iter().enumerate() {
+        let mut spans = vec![Span::raw(prefix.to_string())];
+        for (ci, w) in widths.iter().enumerate() {
+            spans.push(Span::styled("│ ", bstyle));
+            let cell = cells.get(ci).map(|s| s.as_str()).unwrap_or("");
+            let cw = cell_display_width(cell);
+            let pad = w.saturating_sub(cw);
+            if *is_header {
+                spans.push(Span::styled(
+                    cell.replace('`', "").replace("**", ""),
+                    Style::default()
+                        .fg(Theme::ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                let clean_cell = cell.replace('`', "").replace("**", "");
+                spans.push(Span::styled(clean_cell, Theme::text()));
+            }
+            spans.push(Span::raw(format!("{} ", " ".repeat(pad))));
+        }
+        spans.push(Span::styled("│", bstyle));
+        out.push(Line::from(spans));
+
+        if *is_header && has_header_sep && ri + 1 < parsed.len() {
+            out.push(make_border("├", "┼", "┤"));
+        }
+    }
+
+    out.push(make_border("└", "┴", "┘"));
+    out
 }
 
 fn render_code_block(code_lines: &[String], lang: &str, prefix: &str) -> Vec<Line<'static>> {

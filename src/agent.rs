@@ -3,7 +3,7 @@ use crate::context::{
     build_system_prompt, compute_token_breakdown, detect_project_rules_pointer, short_preview,
     spill_or_truncate,
 };
-use crate::guard::check_dangerous_command;
+use crate::guard::{check_dangerous_command, is_safe_readonly_command};
 use crate::llm::LlmClient;
 use crate::mcp::McpManager;
 use crate::session::SessionStore;
@@ -14,8 +14,8 @@ use crate::tools::fs_extra::{edit_file, search_files};
 use crate::tools::web::{web_fetch, web_search};
 use crate::tools::ToolRegistry;
 use crate::types::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, Message, Role, ToolCardStatus, UiCommand,
-    UsageStats,
+    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, Message, Role, ToolCardStatus,
+    UiCommand, UsageStats,
 };
 use crate::undo::UndoStack;
 use anyhow::Result;
@@ -146,6 +146,38 @@ impl AgentRuntime {
                         let _ = self.tx.send(AgentEvent::Error(e.to_string()));
                     }
                 },
+                UiCommand::ListArtifacts => {
+                    let dir = Config::artifacts_dir().join(&self.session.id);
+                    if dir.is_dir() {
+                        if let Ok(entries) = std::fs::read_dir(&dir) {
+                            let mut found = false;
+                            for entry in entries.flatten() {
+                                let p = entry.path();
+                                if p.is_file() {
+                                    found = true;
+                                    let title = p
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("artifact")
+                                        .to_string();
+                                    let _ = self.tx.send(AgentEvent::ArtifactReady {
+                                        path: p.to_string_lossy().to_string(),
+                                        title,
+                                    });
+                                }
+                            }
+                            if !found {
+                                let _ = self.tx.send(AgentEvent::SystemNotice(
+                                    "No artifacts yet for this session. Use /plan <task> first.".into(),
+                                ));
+                            }
+                        }
+                    } else {
+                        let _ = self.tx.send(AgentEvent::SystemNotice(
+                            "No artifacts yet for this session. Use /plan <task> first.".into(),
+                        ));
+                    }
+                }
                 UiCommand::UpdateConfig {
                     base_url,
                     api_key,
@@ -171,7 +203,47 @@ impl AgentRuntime {
                         )));
                     }
                 }
+                UiCommand::UpdateModelSettings {
+                    model,
+                    temperature,
+                    top_p,
+                    max_tokens,
+                    reasoning_effort,
+                    lazy_unload_turns,
+                    spill_threshold_chars,
+                } => {
+                    if !model.trim().is_empty() {
+                        self.cfg.model = model.trim().to_string();
+                    }
+                    self.cfg.temperature = temperature;
+                    self.cfg.top_p = top_p;
+                    self.cfg.max_tokens = max_tokens;
+                    self.cfg.reasoning_effort = reasoning_effort.filter(|s| !s.trim().is_empty());
+                    self.cfg.lazy_unload_turns = lazy_unload_turns;
+                    self.cfg.spill_threshold_chars = spill_threshold_chars.max(400);
+                    let cfg_path = Config::default_config_path();
+                    if let Err(e) = self.cfg.save_to(&cfg_path) {
+                        let _ = self
+                            .tx
+                            .send(AgentEvent::Error(format!("failed saving settings: {e}")));
+                    } else {
+                        let _ = self.tx.send(AgentEvent::ModelChanged {
+                            model: self.cfg.model.clone(),
+                            profile: self.cfg.active_profile.clone(),
+                            base_url: self.cfg.base_url.clone(),
+                        });
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Settings saved (model={}, effort={}, temp={}, top_p={}, max_tokens={})",
+                            self.cfg.model,
+                            self.cfg.reasoning_effort.as_deref().unwrap_or("default"),
+                            self.cfg.temperature.map(|v| format!("{v:.2}")).unwrap_or_else(|| "default".into()),
+                            self.cfg.top_p.map(|v| format!("{v:.2}")).unwrap_or_else(|| "default".into()),
+                            self.cfg.max_tokens.map(|v| v.to_string()).unwrap_or_else(|| "default".into()),
+                        )));
+                    }
+                }
                 UiCommand::ApprovalResponse { .. }
+                | UiCommand::AskUserResponse { .. }
                 | UiCommand::CancelTurn
                 | UiCommand::SteerPrompt(_) => {}
             }
@@ -343,9 +415,9 @@ impl AgentRuntime {
 
             for tc in stream_res.tool_calls {
                 let name = tc.function.name.clone();
-                let args: Value =
-                    serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| Value::Object(Default::default()));
-                let args_preview = short_preview(&tc.function.arguments, 80);
+                let args: Value = serde_json::from_str(&tc.function.arguments)
+                    .unwrap_or_else(|_| Value::Object(Default::default()));
+                let args_preview = format_tool_args_human(&name, &args);
 
                 let _ = self.tx.send(AgentEvent::ToolStarted {
                     id: tc.id.clone(),
@@ -354,15 +426,27 @@ impl AgentRuntime {
                 });
 
                 let started = Instant::now();
+                let pre_diff = if matches!(name.as_str(), "write_file" | "edit_file") {
+                    ToolRegistry::build_diff_preview(&name, &args, &self.cwd)
+                } else {
+                    None
+                };
                 let (status, result_text, spilled_path) =
                     self.execute_tool(&tc.id, &name, &args).await;
                 let elapsed_ms = started.elapsed().as_millis() as u64;
 
+                let card_body = match (&status, pre_diff) {
+                    (ToolCardStatus::Done, Some(diff)) if !diff.trim().is_empty() => {
+                        format!("{result_text}\n{diff}")
+                    }
+                    _ => result_text.clone(),
+                };
+
                 let _ = self.tx.send(AgentEvent::ToolFinished {
                     id: tc.id.clone(),
-                    name: name.clone(),
                     status,
-                    output_preview: short_preview(&result_text, 220),
+                    output_preview: format_tool_output_preview(&card_body, 10, 110),
+                    full_output: card_body,
                     spilled_path,
                     elapsed_ms,
                 });
@@ -402,6 +486,21 @@ impl AgentRuntime {
         Some(msg)
     }
 
+    async fn wait_for_ask_user(&mut self, req: AskUserRequest) -> String {
+        let target_id = req.id.clone();
+        let _ = self.tx.send(AgentEvent::AskUserNeeded(req));
+        while let Some(cmd) = self.rx.recv().await {
+            match cmd {
+                UiCommand::AskUserResponse { id, answer } if id == target_id => {
+                    return answer;
+                }
+                UiCommand::CancelTurn => return "(user cancelled)".to_string(),
+                _ => {}
+            }
+        }
+        "(no answer)".to_string()
+    }
+
     async fn wait_for_approval(&mut self, req: ApprovalRequest) -> ApprovalDecision {
         let target_id = req.id.clone();
         let _ = self.tx.send(AgentEvent::ApprovalNeeded(req));
@@ -432,8 +531,24 @@ impl AgentRuntime {
             None
         };
 
+        let is_readonly_shell = name == "shell"
+            && args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(is_safe_readonly_command)
+                .unwrap_or(false);
+
+        let is_artifact_write = name == "write_file"
+            && args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|p| crate::tools::resolve_path(&self.cwd, p).starts_with(Config::artifacts_dir()))
+                .unwrap_or(false);
+
         let needs_prompt = danger_reason.is_some()
             || (!self.auto_mode
+                && !is_readonly_shell
+                && !is_artifact_write
                 && ToolRegistry::requires_approval(name)
                 && !self.session_allowed.contains(name));
 
@@ -520,7 +635,22 @@ impl AgentRuntime {
                     let full = crate::tools::resolve_path(&self.cwd, p);
                     self.undo.record(&full, "write_file");
                 }
-                write_file(args, &self.cwd).map(|(msg, _)| (msg, true))
+                let res = write_file(args, &self.cwd);
+                if let Ok((_, ref written_path)) = res {
+                    let art_root = Config::artifacts_dir();
+                    if written_path.starts_with(&art_root) {
+                        let title = written_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("artifact")
+                            .to_string();
+                        let _ = self.tx.send(AgentEvent::ArtifactReady {
+                            path: written_path.to_string_lossy().to_string(),
+                            title,
+                        });
+                    }
+                }
+                res.map(|(msg, _)| (msg, true))
             }
             "edit_file" => {
                 if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
@@ -534,6 +664,30 @@ impl AgentRuntime {
                 .await
                 .map(|s| (s, true)),
             "web_fetch" => web_fetch(args).await.map(|s| (s, true)),
+            "ask_user" => {
+                let question = args
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Please choose an option:")
+                    .to_string();
+                let options: Vec<String> = args
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let answer = self
+                    .wait_for_ask_user(AskUserRequest {
+                        id: call_id.to_string(),
+                        question,
+                        options,
+                    })
+                    .await;
+                Ok((format!("User answered: {answer}"), true))
+            }
             "browser_open" | "browser_click" | "browser_type" | "browser_eval" => {
                 browser_dispatch(&self.browser, name, args)
                     .await
@@ -634,6 +788,14 @@ Commands:
   /load <names>    Manually load lazy tool(s) or skill(s)
   /unload <names>  Unload lazy tool(s) (or `all`)
   /skills          List discovered skills
+  /use <skill>     Load a skill into context
+  /plan <task>     Create a plan artifact in temp (keeps repo clean)
+  /artifact        Review artifacts (Open / Accept / Decline)
+  /diff            Show git diff in chat (0 LLM tokens)
+  /status          Show git status in chat (0 LLM tokens)
+  /queue           Manage queued messages
+  /find <text>     Search & jump in chat history
+  /settings        Model settings (effort, temp, top_p, max_tokens)
   /undo            Revert last write_file / edit_file
   /compact         Summarize old turns & unload lazy tools
   /auto            Toggle ASK / AUTO mode
@@ -707,6 +869,99 @@ Commands:
                     let _ = self
                         .tx
                         .send(AgentEvent::SystemNotice(format!("Unloaded: {:?}", unloaded)));
+                }
+            }
+            "/plan" => {
+                let task = arg.join(" ");
+                let plan_dir = Config::artifacts_dir().join(&self.session.id);
+                let _ = std::fs::create_dir_all(&plan_dir);
+                let plan_path = plan_dir.join("plan.md");
+                if task.trim().is_empty() {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(
+                        "Usage: /plan <what you want to build or change>".into(),
+                    ));
+                } else {
+                    let prompt = format!(
+                        "Create a concise, detailed implementation plan for the task below.\n\
+                         IMPORTANT: Save the plan to `{}` using write_file (OUTSIDE the project repo — do NOT create plan files in the repo, and do NOT modify project code yet).\n\
+                         After saving the plan, tell the user to run /artifact to Open, Accept, or Decline.\n\n\
+                         Task: {task}",
+                        plan_path.display()
+                    );
+                    if let Err(e) = self.handle_user_turn(prompt).await {
+                        let _ = self.tx.send(AgentEvent::Error(e.to_string()));
+                    }
+                    let _ = self.tx.send(AgentEvent::TurnFinished);
+                }
+            }
+            "/use" => {
+                if arg.is_empty() {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(
+                        "Usage: /use <skill-name> (see /skills)".into(),
+                    ));
+                } else {
+                    let name = arg[0];
+                    if let Some(sk) = self.skills.iter_mut().find(|s| s.name == name) {
+                        sk.loaded = true;
+                        let body = format!("# Skill: {}\n{}", sk.name, sk.body);
+                        let msg = Message::system(body);
+                        let _ = self.session.append(&msg);
+                        self.history.push(msg);
+                        self.emit_context_update();
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Skill '{name}' loaded into active context."
+                        )));
+                    } else {
+                        let _ = self.tx.send(AgentEvent::Error(format!(
+                            "Skill '{name}' not found. Type /skills to list installed skills."
+                        )));
+                    }
+                }
+            }
+            "/diff" => {
+                let args = serde_json::json!({ "command": "git diff" });
+                match run_shell(&args, &self.cwd).await {
+                    Ok((out, ok)) => {
+                        let body = if out.trim().is_empty() || out.contains("exit code: 0") {
+                            "(working tree clean — no unstaged diff)".to_string()
+                        } else {
+                            let (compact, _) = spill_or_truncate(
+                                &out,
+                                self.cfg.spill_threshold_chars,
+                                &self.session.id,
+                                "git_diff",
+                            );
+                            compact
+                        };
+                        let _ = self.tx.send(AgentEvent::ShellEscapeOutput {
+                            command: "git diff".into(),
+                            output: body,
+                            success: ok,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = self.tx.send(AgentEvent::Error(format!("git diff failed: {e}")));
+                    }
+                }
+            }
+            "/status" => {
+                let args = serde_json::json!({ "command": "git status --short" });
+                match run_shell(&args, &self.cwd).await {
+                    Ok((out, ok)) => {
+                        let body = if out.contains("exit code: 0") {
+                            "(clean working tree)".to_string()
+                        } else {
+                            out
+                        };
+                        let _ = self.tx.send(AgentEvent::ShellEscapeOutput {
+                            command: "git status --short".into(),
+                            output: body,
+                            success: ok,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = self.tx.send(AgentEvent::Error(format!("git status failed: {e}")));
+                    }
                 }
             }
             "/skills" => {
@@ -811,10 +1066,114 @@ Commands:
                 self.emit_context_update();
             }
             _ => {
+                if let Some(skill_name) = cmd.strip_prefix('/') {
+                    if let Some(idx) = self.skills.iter().position(|s| s.name == skill_name) {
+                        let already = self.skills[idx].loaded;
+                        if !already {
+                            self.skills[idx].loaded = true;
+                            let body = format!(
+                                "# Skill: {}\n{}",
+                                self.skills[idx].name, self.skills[idx].body
+                            );
+                            let msg = Message::system(body);
+                            let _ = self.session.append(&msg);
+                            self.history.push(msg);
+                            self.emit_context_update();
+                        }
+                        if arg.is_empty() {
+                            let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                                "Skill '{skill_name}' {} — ready to use!",
+                                if already { "already active" } else { "loaded" }
+                            )));
+                        } else {
+                            let prompt = arg.join(" ");
+                            if let Err(e) = self.handle_user_turn(prompt).await {
+                                let _ = self.tx.send(AgentEvent::Error(e.to_string()));
+                            }
+                            let _ = self.tx.send(AgentEvent::TurnFinished);
+                        }
+                        return;
+                    }
+                }
                 let _ = self.tx.send(AgentEvent::SystemNotice(format!(
                     "Unknown command '{cmd}'. Type /help."
                 )));
             }
         }
     }
+}
+
+/// Format tool arguments into a concise, human-readable line (no raw JSON noise).
+fn format_tool_args_human(name: &str, args: &Value) -> String {
+    let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let raw = match name {
+        "shell" => format!("$ {}", s("command")),
+        "read_file" => {
+            let path = s("path");
+            let start = args.get("start_line").and_then(|v| v.as_u64());
+            let end = args.get("end_line").and_then(|v| v.as_u64());
+            match (start, end) {
+                (Some(a), Some(b)) => format!("{path} (L{a}–{b})"),
+                (Some(a), None) => format!("{path} (L{a}+)"),
+                _ => path.to_string(),
+            }
+        }
+        "write_file" => {
+            let bytes = s("content").len();
+            format!("{} ({bytes} bytes)", s("path"))
+        }
+        "edit_file" => format!("patch {}", s("path")),
+        "search_files" => {
+            let path = s("path");
+            if path.is_empty() {
+                format!("\"{}\"", s("query"))
+            } else {
+                format!("\"{}\" in {path}", s("query"))
+            }
+        }
+        "web_search" => format!("\"{}\"", s("query")),
+        "web_fetch" | "browser_open" => s("url").to_string(),
+        "browser_click" => format!("click {}", s("selector")),
+        "browser_type" => format!("type \"{}\" → {}", short_preview(s("text"), 24), s("selector")),
+        "browser_eval" => short_preview(s("js"), 72),
+        "load_tools" => args
+            .get("names")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+        _ => short_preview(&args.to_string(), 80),
+    };
+    short_preview(&raw, 96)
+}
+
+/// Preserve newlines for readable tool output previews inside tool cards.
+fn format_tool_output_preview(text: &str, max_lines: usize, max_line_chars: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out: Vec<String> = lines
+        .iter()
+        .take(max_lines)
+        .map(|l| {
+            let t = l.trim_end();
+            if t.chars().count() > max_line_chars {
+                let mut s: String = t.chars().take(max_line_chars - 1).collect();
+                s.push('…');
+                s
+            } else {
+                t.to_string()
+            }
+        })
+        .collect();
+    let hidden = lines.len().saturating_sub(max_lines);
+    if hidden > 0 {
+        out.push(format!("… ({hidden} more lines)"));
+    }
+    out.join("\n")
 }

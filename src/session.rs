@@ -10,7 +10,6 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
     pub id: String,
-    pub path: PathBuf,
     pub updated_at: DateTime<Utc>,
     pub message_count: usize,
     pub preview: String,
@@ -137,7 +136,6 @@ impl SessionStore {
             }
             items.push(SessionInfo {
                 id,
-                path,
                 updated_at,
                 message_count: count,
                 preview,

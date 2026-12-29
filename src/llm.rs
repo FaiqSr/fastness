@@ -58,6 +58,20 @@ impl LlmClient {
             "stream": true,
             "stream_options": { "include_usage": true },
         });
+        if let Some(t) = cfg.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(tp) = cfg.top_p {
+            body["top_p"] = json!(tp);
+        }
+        if let Some(mt) = cfg.max_tokens {
+            body["max_tokens"] = json!(mt);
+        }
+        if let Some(effort) = cfg.reasoning_effort.as_deref() {
+            if !effort.trim().is_empty() {
+                body["reasoning_effort"] = json!(effort.trim());
+            }
+        }
 
         if !active_tools.is_empty() {
             let tools_json: Vec<Value> = active_tools.iter().map(|t| t.to_openai_json()).collect();

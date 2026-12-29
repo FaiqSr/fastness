@@ -63,6 +63,15 @@ pub struct Config {
     pub output_cost_per_1m: f64,
     #[serde(default)]
     pub cached_cost_per_1m: f64,
+    /// Optional model generation settings (omitted from API request when None)
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, ModelProfile>,
     #[serde(default)]
@@ -114,6 +123,10 @@ impl Default for Config {
             input_cost_per_1m: 0.0,
             output_cost_per_1m: 0.0,
             cached_cost_per_1m: 0.0,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            reasoning_effort: None,
             profiles: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
         }
@@ -140,6 +153,10 @@ impl Config {
 
     pub fn spills_dir() -> PathBuf {
         Self::data_dir().join("spills")
+    }
+
+    pub fn artifacts_dir() -> PathBuf {
+        Self::data_dir().join("artifacts")
     }
 
     pub fn load(

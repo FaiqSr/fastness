@@ -67,10 +67,6 @@ impl UndoStack {
             }
         }
     }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
 }
 
 #[cfg(test)]

@@ -240,6 +240,25 @@ impl ToolRegistry {
                 "eval js",
                 "browser",
             ),
+            (
+                ToolSchema {
+                    name: "ask_user".into(),
+                    description: "Ask the user an interactive multiple-choice question in the terminal UI.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string" },
+                            "options": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            }
+                        },
+                        "required": ["question", "options"]
+                    }),
+                },
+                "ask user",
+                "lazy",
+            ),
         ];
 
         for (schema, hint, group) in lazy_list {
@@ -408,7 +427,6 @@ impl ToolRegistry {
                 hint: e.hint.clone(),
                 group: e.group.clone(),
                 active: e.loaded,
-                last_used_turn: e.last_used_turn,
             })
             .collect();
         items.sort_by(|a, b| {

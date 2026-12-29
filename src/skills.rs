@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 pub struct SkillEntry {
     pub name: String,
     pub description: String,
-    pub path: PathBuf,
     pub body: String,
     pub loaded: bool,
     pub is_local: bool,
@@ -79,7 +78,6 @@ pub fn discover_skills(cwd: &Path) -> Vec<SkillEntry> {
             out.push(SkillEntry {
                 name,
                 description,
-                path: skill_file,
                 body,
                 loaded: false,
                 is_local,
@@ -94,8 +92,6 @@ pub fn summarize_skills(skills: &[SkillEntry]) -> Vec<SkillSummary> {
         .iter()
         .map(|s| SkillSummary {
             name: s.name.clone(),
-            description: s.description.clone(),
-            path: s.path.to_string_lossy().to_string(),
             loaded: s.loaded,
         })
         .collect()
