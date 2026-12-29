@@ -1,0 +1,820 @@
+use crate::config::Config;
+use crate::context::{
+    build_system_prompt, compute_token_breakdown, detect_project_rules_pointer, short_preview,
+    spill_or_truncate,
+};
+use crate::guard::check_dangerous_command;
+use crate::llm::LlmClient;
+use crate::mcp::McpManager;
+use crate::session::SessionStore;
+use crate::skills::{discover_skills, summarize_skills, SkillEntry};
+use crate::tools::browser::{dispatch as browser_dispatch, SharedBrowser};
+use crate::tools::core::{read_file, run_shell, write_file};
+use crate::tools::fs_extra::{edit_file, search_files};
+use crate::tools::web::{web_fetch, web_search};
+use crate::tools::ToolRegistry;
+use crate::types::{
+    AgentEvent, ApprovalDecision, ApprovalRequest, Message, Role, ToolCardStatus, UiCommand,
+    UsageStats,
+};
+use crate::undo::UndoStack;
+use anyhow::Result;
+use serde_json::Value;
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+pub struct AgentRuntime {
+    pub cfg: Config,
+    pub cwd: PathBuf,
+    pub llm: LlmClient,
+    pub mcp: McpManager,
+    pub registry: ToolRegistry,
+    pub skills: Vec<SkillEntry>,
+    pub rules_pointer: Option<String>,
+    pub session: SessionStore,
+    pub history: Vec<Message>,
+    pub undo: UndoStack,
+    pub usage: UsageStats,
+    pub turn_number: usize,
+    pub auto_mode: bool,
+    pub session_allowed: HashSet<String>,
+    pub pending_steer: VecDeque<String>,
+    pub last_prompt_tokens: Option<usize>,
+    pub browser: Arc<SharedBrowser>,
+    pub tx: mpsc::UnboundedSender<AgentEvent>,
+    pub rx: mpsc::UnboundedReceiver<UiCommand>,
+}
+
+impl AgentRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: Config,
+        cwd: PathBuf,
+        mcp: McpManager,
+        session: SessionStore,
+        history: Vec<Message>,
+        auto_mode: bool,
+        tx: mpsc::UnboundedSender<AgentEvent>,
+        rx: mpsc::UnboundedReceiver<UiCommand>,
+    ) -> Self {
+        let registry = ToolRegistry::new(&mcp.tools);
+        let skills = discover_skills(&cwd);
+        let rules_pointer = detect_project_rules_pointer(&cwd);
+        let browser = Arc::new(SharedBrowser::new(cfg.chrome_path.clone()));
+        Self {
+            cfg,
+            cwd,
+            llm: LlmClient::new(),
+            mcp,
+            registry,
+            skills,
+            rules_pointer,
+            session,
+            history,
+            undo: UndoStack::new(50),
+            usage: UsageStats::default(),
+            turn_number: 0,
+            auto_mode,
+            session_allowed: HashSet::new(),
+            pending_steer: VecDeque::new(),
+            last_prompt_tokens: None,
+            browser,
+            tx,
+            rx,
+        }
+    }
+
+    pub async fn run(mut self) {
+        let _ = self.tx.send(AgentEvent::McpStatusUpdated(self.mcp.statuses.clone()));
+        self.emit_context_update();
+
+        while let Some(cmd) = self.rx.recv().await {
+            match cmd {
+                UiCommand::SendPrompt(text) => {
+                    let trimmed = text.trim().to_string();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = self.handle_user_turn(trimmed).await {
+                        let _ = self.tx.send(AgentEvent::Error(e.to_string()));
+                    }
+                    let _ = self.tx.send(AgentEvent::TurnFinished);
+                }
+                UiCommand::RunShellEscape(cmd_str) => {
+                    let args = serde_json::json!({ "command": cmd_str });
+                    match run_shell(&args, &self.cwd).await {
+                        Ok((out, ok)) => {
+                            let (compact, _) = spill_or_truncate(
+                                &out,
+                                self.cfg.spill_threshold_chars,
+                                &self.session.id,
+                                "escape",
+                            );
+                            let _ = self.tx.send(AgentEvent::ShellEscapeOutput {
+                                command: cmd_str,
+                                output: compact,
+                                success: ok,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = self.tx.send(AgentEvent::ShellEscapeOutput {
+                                command: cmd_str,
+                                output: e.to_string(),
+                                success: false,
+                            });
+                        }
+                    }
+                }
+                UiCommand::SlashCommand(raw) => {
+                    self.handle_slash(&raw).await;
+                }
+                UiCommand::LoadSession(id) => match SessionStore::open_existing(&id) {
+                    Ok((store, msgs)) => {
+                        self.session = store;
+                        self.history = msgs.clone();
+                        self.last_prompt_tokens = None;
+                        let _ = self.tx.send(AgentEvent::SessionLoaded {
+                            session_id: self.session.id.clone(),
+                            messages: msgs,
+                        });
+                        self.emit_context_update();
+                    }
+                    Err(e) => {
+                        let _ = self.tx.send(AgentEvent::Error(e.to_string()));
+                    }
+                },
+                UiCommand::UpdateConfig {
+                    base_url,
+                    api_key,
+                    model,
+                } => {
+                    self.cfg.base_url = base_url.trim_end_matches('/').to_string();
+                    self.cfg.api_key = api_key.trim().to_string();
+                    self.cfg.model = model.trim().to_string();
+                    let cfg_path = Config::default_config_path();
+                    if let Err(e) = self.cfg.save_to(&cfg_path) {
+                        let _ = self
+                            .tx
+                            .send(AgentEvent::Error(format!("failed saving config: {e}")));
+                    } else {
+                        let _ = self.tx.send(AgentEvent::ModelChanged {
+                            model: self.cfg.model.clone(),
+                            profile: self.cfg.active_profile.clone(),
+                            base_url: self.cfg.base_url.clone(),
+                        });
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Saved config to {}",
+                            cfg_path.display()
+                        )));
+                    }
+                }
+                UiCommand::ApprovalResponse { .. }
+                | UiCommand::CancelTurn
+                | UiCommand::SteerPrompt(_) => {}
+            }
+        }
+
+        self.browser.shutdown().await;
+    }
+
+    fn emit_context_update(&self) {
+        let idx = self.registry.lazy_index_line(&self.skills);
+        let bd = compute_token_breakdown(
+            &self.registry.core_schemas(),
+            &self.registry.loaded_lazy_schemas(),
+            &idx,
+            self.rules_pointer.as_deref(),
+            &self.history,
+            self.last_prompt_tokens,
+        );
+        let _ = self.tx.send(AgentEvent::ContextUpdated {
+            breakdown: bd,
+            usage: self.usage.clone(),
+            active_tools: self.registry.list_items(),
+            skills: summarize_skills(&self.skills),
+        });
+    }
+
+    fn expand_file_mentions(&self, text: &str) -> String {
+        let mut attachments = Vec::new();
+        for token in text.split_whitespace() {
+            if let Some(raw) = token.strip_prefix('@') {
+                let clean = raw.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']'));
+                if clean.is_empty() {
+                    continue;
+                }
+                let p = crate::tools::resolve_path(&self.cwd, clean);
+                if p.is_file() {
+                    if let Ok(content) = std::fs::read_to_string(&p) {
+                        let (compact, _) = spill_or_truncate(
+                            &content,
+                            3000,
+                            &self.session.id,
+                            &format!("mention_{}", clean.replace('/', "_")),
+                        );
+                        attachments.push(format!("<file path=\"{clean}\">\n{compact}\n</file>"));
+                    }
+                }
+            }
+        }
+        if attachments.is_empty() {
+            text.to_string()
+        } else {
+            format!("{text}\n\n{}", attachments.join("\n\n"))
+        }
+    }
+
+    async fn handle_user_turn(&mut self, raw_text: String) -> Result<()> {
+        if self.cfg.needs_setup() {
+            anyhow::bail!("API key missing. Set OPENAI_API_KEY or configure ~/.config/fastness/config.toml");
+        }
+
+        let _ = self.tx.send(AgentEvent::TurnStarted);
+        self.turn_number += 1;
+
+        // Auto-unload stale lazy tools
+        let pruned = self
+            .registry
+            .prune_unused(self.turn_number, self.cfg.lazy_unload_turns);
+        if !pruned.is_empty() {
+            let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                "Auto-unloaded unused lazy tools: {}",
+                pruned.join(", ")
+            )));
+        }
+
+        let expanded = self.expand_file_mentions(&raw_text);
+        let user_msg = Message::user(expanded);
+        let _ = self.session.append(&user_msg);
+        self.history.push(user_msg);
+        self.emit_context_update();
+
+        // Auto-compact if nearing context window
+        self.maybe_auto_compact().await;
+
+        let max_steps = self.cfg.max_steps_per_turn;
+        for _step in 0..max_steps {
+            let idx = self.registry.lazy_index_line(&self.skills);
+            let sys_prompt = build_system_prompt(&idx, self.rules_pointer.as_deref());
+            let active_tools = self.registry.active_schemas();
+
+            let tx_text = self.tx.clone();
+            let tx_reason = self.tx.clone();
+            let stream_res = {
+                let stream_fut = self.llm.stream_chat(
+                    &self.cfg,
+                    &sys_prompt,
+                    &self.history,
+                    &active_tools,
+                    move |delta| {
+                        let _ = tx_text.send(AgentEvent::StreamDelta(delta.to_string()));
+                    },
+                    move |rdelta| {
+                        let _ = tx_reason.send(AgentEvent::ReasoningDelta(rdelta.to_string()));
+                    },
+                );
+                tokio::pin!(stream_fut);
+                loop {
+                    tokio::select! {
+                        res = &mut stream_fut => break res?,
+                        Some(cmd) = self.rx.recv() => {
+                            match cmd {
+                                UiCommand::CancelTurn => {
+                                    let _ = self.tx.send(AgentEvent::SystemNotice("Turn cancelled.".into()));
+                                    return Ok(());
+                                }
+                                UiCommand::SteerPrompt(msg) => {
+                                    self.pending_steer.push_back(msg);
+                                    let _ = self.tx.send(AgentEvent::SystemNotice(
+                                        "Message queued for next step (waiting for current work to finish).".into(),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            };
+
+            // Update token usage & cost
+            if let (Some(pt), Some(ct)) = (stream_res.prompt_tokens, stream_res.completion_tokens) {
+                let cached = stream_res.cached_tokens.unwrap_or(0);
+                self.last_prompt_tokens = Some(pt as usize);
+                self.usage.add(
+                    pt,
+                    ct,
+                    cached,
+                    self.cfg.input_cost_per_1m,
+                    self.cfg.output_cost_per_1m,
+                    self.cfg.cached_cost_per_1m,
+                );
+            }
+
+            let assistant_msg = Message::assistant(
+                stream_res.content.clone(),
+                stream_res.reasoning.clone(),
+                if stream_res.tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(stream_res.tool_calls.clone())
+                },
+            );
+            let _ = self.session.append(&assistant_msg);
+            self.history.push(assistant_msg);
+
+            let _ = self.tx.send(AgentEvent::AssistantMessageComplete {
+                content: stream_res.content,
+                reasoning: stream_res.reasoning,
+            });
+            self.emit_context_update();
+
+            if stream_res.tool_calls.is_empty() {
+                // If user steered while the model finished answering, continue immediately with that message!
+                self.drain_steer_commands();
+                if let Some(steer_msg) = self.pop_and_record_steer() {
+                    let _ = steer_msg;
+                    continue;
+                }
+                return Ok(());
+            }
+
+            for tc in stream_res.tool_calls {
+                let name = tc.function.name.clone();
+                let args: Value =
+                    serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| Value::Object(Default::default()));
+                let args_preview = short_preview(&tc.function.arguments, 80);
+
+                let _ = self.tx.send(AgentEvent::ToolStarted {
+                    id: tc.id.clone(),
+                    name: name.clone(),
+                    args_preview,
+                });
+
+                let started = Instant::now();
+                let (status, result_text, spilled_path) =
+                    self.execute_tool(&tc.id, &name, &args).await;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+
+                let _ = self.tx.send(AgentEvent::ToolFinished {
+                    id: tc.id.clone(),
+                    name: name.clone(),
+                    status,
+                    output_preview: short_preview(&result_text, 220),
+                    spilled_path,
+                    elapsed_ms,
+                });
+
+                let tool_msg = Message::tool(tc.id, name, result_text);
+                let _ = self.session.append(&tool_msg);
+                self.history.push(tool_msg);
+                self.emit_context_update();
+            }
+
+            // Inject any forced/steered user message gracefully right after current tool calls finish!
+            self.drain_steer_commands();
+            while self.pop_and_record_steer().is_some() {}
+        }
+
+        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+            "Reached max steps per turn ({max_steps})."
+        )));
+        Ok(())
+    }
+
+    fn drain_steer_commands(&mut self) {
+        while let Ok(cmd) = self.rx.try_recv() {
+            if let UiCommand::SteerPrompt(msg) = cmd {
+                self.pending_steer.push_back(msg);
+            }
+        }
+    }
+
+    fn pop_and_record_steer(&mut self) -> Option<String> {
+        let msg = self.pending_steer.pop_front()?;
+        let expanded = self.expand_file_mentions(&msg);
+        let user_msg = Message::user(expanded);
+        let _ = self.session.append(&user_msg);
+        self.history.push(user_msg);
+        self.emit_context_update();
+        Some(msg)
+    }
+
+    async fn wait_for_approval(&mut self, req: ApprovalRequest) -> ApprovalDecision {
+        let target_id = req.id.clone();
+        let _ = self.tx.send(AgentEvent::ApprovalNeeded(req));
+        while let Some(cmd) = self.rx.recv().await {
+            match cmd {
+                UiCommand::ApprovalResponse { id, decision } if id == target_id => {
+                    return decision;
+                }
+                UiCommand::CancelTurn => return ApprovalDecision::Deny,
+                _ => {}
+            }
+        }
+        ApprovalDecision::Deny
+    }
+
+    async fn execute_tool(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        args: &Value,
+    ) -> (ToolCardStatus, String, Option<String>) {
+        // 1. Check dangerous command guard (forces confirmation even in --auto mode!)
+        let danger_reason = if name == "shell" {
+            args.get("command")
+                .and_then(|v| v.as_str())
+                .and_then(check_dangerous_command)
+        } else {
+            None
+        };
+
+        let needs_prompt = danger_reason.is_some()
+            || (!self.auto_mode
+                && ToolRegistry::requires_approval(name)
+                && !self.session_allowed.contains(name));
+
+        if needs_prompt {
+            let summary = match name {
+                "shell" => args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                "write_file" | "edit_file" => args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                _ => args.to_string(),
+            };
+            let diff_preview = ToolRegistry::build_diff_preview(name, args, &self.cwd);
+            let decision = self
+                .wait_for_approval(ApprovalRequest {
+                    id: call_id.to_string(),
+                    tool_name: name.to_string(),
+                    summary,
+                    diff_preview,
+                    danger_reason,
+                })
+                .await;
+            match decision {
+                ApprovalDecision::Deny => {
+                    return (
+                        ToolCardStatus::Denied,
+                        "User denied this tool execution.".to_string(),
+                        None,
+                    );
+                }
+                ApprovalDecision::AllowSession => {
+                    self.session_allowed.insert(name.to_string());
+                }
+                ApprovalDecision::AllowOnce => {}
+            }
+        }
+
+        self.registry.mark_used(name, self.turn_number);
+
+        // 2. Dispatch
+        let raw_result: Result<(String, bool)> = match name {
+            "load_tools" => {
+                let names: Vec<String> = args
+                    .get("names")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (loaded_tools, not_in_tools) = self.registry.load(&names, self.turn_number);
+                let mut skill_bodies = Vec::new();
+                let mut missing = Vec::new();
+                for candidate in not_in_tools {
+                    if let Some(sk) = self.skills.iter_mut().find(|s| s.name == candidate) {
+                        sk.loaded = true;
+                        skill_bodies.push(format!("# Skill: {}\n{}", sk.name, sk.body));
+                    } else {
+                        missing.push(candidate);
+                    }
+                }
+                let mut lines = Vec::new();
+                if !loaded_tools.is_empty() {
+                    lines.push(format!("Loaded tools: {}", loaded_tools.join(", ")));
+                }
+                if !skill_bodies.is_empty() {
+                    lines.push(skill_bodies.join("\n\n"));
+                }
+                if !missing.is_empty() {
+                    lines.push(format!("Unknown: {}", missing.join(", ")));
+                }
+                Ok((lines.join("\n"), true))
+            }
+            "shell" => run_shell(args, &self.cwd).await,
+            "read_file" => read_file(args, &self.cwd).map(|s| (s, true)),
+            "write_file" => {
+                if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                    let full = crate::tools::resolve_path(&self.cwd, p);
+                    self.undo.record(&full, "write_file");
+                }
+                write_file(args, &self.cwd).map(|(msg, _)| (msg, true))
+            }
+            "edit_file" => {
+                if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                    let full = crate::tools::resolve_path(&self.cwd, p);
+                    self.undo.record(&full, "edit_file");
+                }
+                edit_file(args, &self.cwd).map(|(msg, _)| (msg, true))
+            }
+            "search_files" => search_files(args, &self.cwd).map(|s| (s, true)),
+            "web_search" => web_search(args, self.cfg.searxng_url.as_deref())
+                .await
+                .map(|s| (s, true)),
+            "web_fetch" => web_fetch(args).await.map(|s| (s, true)),
+            "browser_open" | "browser_click" | "browser_type" | "browser_eval" => {
+                browser_dispatch(&self.browser, name, args)
+                    .await
+                    .map(|s| (s, true))
+            }
+            other => {
+                let mcp_ref = self.registry.entries.get(other).and_then(|e| e.mcp_ref.clone());
+                if let Some((srv, remote)) = mcp_ref {
+                    self.mcp.call(&srv, &remote, args.clone()).await.map(|s| (s, true))
+                } else {
+                    Err(anyhow::anyhow!(
+                        "unknown or unloaded tool '{other}' — call load_tools first"
+                    ))
+                }
+            }
+        };
+
+        match raw_result {
+            Ok((text, ok)) => {
+                let (compact, spilled) = spill_or_truncate(
+                    &text,
+                    self.cfg.spill_threshold_chars,
+                    &self.session.id,
+                    call_id,
+                );
+                (
+                    if ok {
+                        ToolCardStatus::Done
+                    } else {
+                        ToolCardStatus::Error
+                    },
+                    compact,
+                    spilled,
+                )
+            }
+            Err(e) => (ToolCardStatus::Error, format!("Error: {e}"), None),
+        }
+    }
+
+    async fn maybe_auto_compact(&mut self) {
+        let idx = self.registry.lazy_index_line(&self.skills);
+        let bd = compute_token_breakdown(
+            &self.registry.core_schemas(),
+            &self.registry.loaded_lazy_schemas(),
+            &idx,
+            self.rules_pointer.as_deref(),
+            &self.history,
+            self.last_prompt_tokens,
+        );
+        let threshold =
+            (self.cfg.max_context_tokens as f32 * self.cfg.compact_threshold_ratio) as usize;
+        if bd.display_total() > threshold && self.history.len() > 6 {
+            let _ = self.compact_history().await;
+        }
+    }
+
+    async fn compact_history(&mut self) -> Result<String> {
+        if self.history.len() <= 4 {
+            return Ok("History too short to compact.".into());
+        }
+        let keep_recent = 4usize.min(self.history.len());
+        let split_at = self.history.len() - keep_recent;
+        let older = &self.history[..split_at];
+        let mut transcript = String::new();
+        for m in older {
+            let role = match m.role {
+                Role::User => "User",
+                Role::Assistant => "Assistant",
+                Role::Tool => "Tool",
+                Role::System => "System",
+            };
+            transcript.push_str(&format!("{role}: {}\n", short_preview(&m.content, 400)));
+        }
+        let summary = self.llm.summarize(&self.cfg, &transcript).await?;
+        let mut new_history = vec![Message::system(format!("Conversation summary:\n{summary}"))];
+        new_history.extend(self.history[split_at..].iter().cloned());
+        self.history = new_history;
+        let _ = self.session.rewrite_all(&self.history);
+        let unloaded = self.registry.unload_all_lazy();
+        self.last_prompt_tokens = None;
+        self.emit_context_update();
+        Ok(format!(
+            "Compacted history ({split_at} msgs summarized, {unloaded} lazy tools unloaded)."
+        ))
+    }
+
+    async fn handle_slash(&mut self, raw: &str) {
+        let mut parts = raw.trim().split_whitespace();
+        let cmd = parts.next().unwrap_or("");
+        let arg: Vec<&str> = parts.collect();
+
+        match cmd {
+            "/help" => {
+                let help = "\
+Commands:
+  /help            Show this help
+  /tools           List active & lazy tools
+  /load <names>    Manually load lazy tool(s) or skill(s)
+  /unload <names>  Unload lazy tool(s) (or `all`)
+  /skills          List discovered skills
+  /undo            Revert last write_file / edit_file
+  /compact         Summarize old turns & unload lazy tools
+  /auto            Toggle ASK / AUTO mode
+  /model <name>    Switch model name
+  /profile <name>  Switch named config profile
+  /mcp             Show MCP server statuses
+  /clear           Start a fresh session
+  !<cmd>           Quick shell escape (0 LLM tokens)
+  @<path>          Attach file context with Tab autocomplete";
+                let _ = self.tx.send(AgentEvent::SystemNotice(help.into()));
+            }
+            "/auto" => {
+                self.auto_mode = !self.auto_mode;
+                let _ = self.tx.send(AgentEvent::AutoModeChanged(self.auto_mode));
+                let label = if self.auto_mode { "AUTO" } else { "ASK" };
+                let _ = self
+                    .tx
+                    .send(AgentEvent::SystemNotice(format!("Mode switched to {label}")));
+            }
+            "/undo" => match self.undo.undo_last() {
+                Ok(Some(msg)) => {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(msg));
+                }
+                Ok(None) => {
+                    let _ = self
+                        .tx
+                        .send(AgentEvent::SystemNotice("Nothing to undo.".into()));
+                }
+                Err(e) => {
+                    let _ = self.tx.send(AgentEvent::Error(format!("undo failed: {e}")));
+                }
+            },
+            "/compact" => match self.compact_history().await {
+                Ok(msg) => {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(msg));
+                }
+                Err(e) => {
+                    let _ = self
+                        .tx
+                        .send(AgentEvent::Error(format!("compact failed: {e}")));
+                }
+            },
+            "/tools" => {
+                let mut lines = Vec::new();
+                for item in self.registry.list_items() {
+                    let mark = if item.active { "●" } else { "○" };
+                    lines.push(format!("{mark} {:<24} [{}] {}", item.name, item.group, item.hint));
+                }
+                let _ = self.tx.send(AgentEvent::SystemNotice(lines.join("\n")));
+            }
+            "/load" => {
+                let names: Vec<String> = arg.iter().map(|s| s.to_string()).collect();
+                let (loaded, missing) = self.registry.load(&names, self.turn_number);
+                self.emit_context_update();
+                let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                    "Loaded: {:?} | Missing: {:?}",
+                    loaded, missing
+                )));
+            }
+            "/unload" => {
+                if arg.first().copied() == Some("all") {
+                    let n = self.registry.unload_all_lazy();
+                    self.emit_context_update();
+                    let _ = self
+                        .tx
+                        .send(AgentEvent::SystemNotice(format!("Unloaded {n} lazy tools.")));
+                } else {
+                    let names: Vec<String> = arg.iter().map(|s| s.to_string()).collect();
+                    let unloaded = self.registry.unload(&names);
+                    self.emit_context_update();
+                    let _ = self
+                        .tx
+                        .send(AgentEvent::SystemNotice(format!("Unloaded: {:?}", unloaded)));
+                }
+            }
+            "/skills" => {
+                if self.skills.is_empty() {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(
+                        "No skills found in .fastness/skills/, .agents/skills/, ~/.config/fastness/skills/, or ~/.agents/skills/".into(),
+                    ));
+                } else {
+                    let mut lines = vec![format!(
+                        "Installed skills ({} total — use /load <name> to activate):",
+                        self.skills.len()
+                    )];
+                    for s in &self.skills {
+                        let mark = if s.loaded { "●" } else { "○" };
+                        let desc = short_preview(&s.description, 68);
+                        lines.push(format!("{mark} {:<24} — {desc}", s.name));
+                    }
+                    let _ = self.tx.send(AgentEvent::SystemNotice(lines.join("\n")));
+                }
+            }
+            "/model" => {
+                if let Some(m) = arg.first() {
+                    self.cfg.model = (*m).to_string();
+                    self.cfg.active_profile = None;
+                    let _ = self.tx.send(AgentEvent::ModelChanged {
+                        model: self.cfg.model.clone(),
+                        profile: None,
+                        base_url: self.cfg.base_url.clone(),
+                    });
+                    let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                        "Model set to {}",
+                        self.cfg.model
+                    )));
+                } else {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                        "Current model: {} ({})",
+                        self.cfg.model, self.cfg.base_url
+                    )));
+                }
+            }
+            "/profile" => {
+                if let Some(name) = arg.first() {
+                    match self.cfg.apply_profile(name) {
+                        Ok(()) => {
+                            let _ = self.tx.send(AgentEvent::ModelChanged {
+                                model: self.cfg.model.clone(),
+                                profile: Some((*name).to_string()),
+                                base_url: self.cfg.base_url.clone(),
+                            });
+                            let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                                "Switched to profile '{name}' ({})",
+                                self.cfg.model
+                            )));
+                        }
+                        Err(e) => {
+                            let _ = self.tx.send(AgentEvent::Error(e.to_string()));
+                        }
+                    }
+                } else if self.cfg.profiles.is_empty() {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(
+                        "No profiles defined in config.toml ([profiles.<name>]).".into(),
+                    ));
+                } else {
+                    let names: Vec<String> = self.cfg.profiles.keys().cloned().collect();
+                    let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                        "Profiles: {}",
+                        names.join(", ")
+                    )));
+                }
+            }
+            "/mcp" => {
+                if self.mcp.statuses.is_empty() {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(
+                        "No MCP servers configured ([mcp_servers.<name>] in config.toml).".into(),
+                    ));
+                } else {
+                    let lines: Vec<String> = self
+                        .mcp
+                        .statuses
+                        .iter()
+                        .map(|s| match &s.error {
+                            None => format!(
+                                "● {} ({}) — {} lazy tools",
+                                s.name, s.transport, s.tool_count
+                            ),
+                            Some(e) => format!("✗ {} ({}) — {}", s.name, s.transport, e),
+                        })
+                        .collect();
+                    let _ = self.tx.send(AgentEvent::SystemNotice(lines.join("\n")));
+                }
+            }
+            "/clear" => {
+                self.history.clear();
+                self.last_prompt_tokens = None;
+                self.registry.unload_all_lazy();
+                if let Ok(store) = SessionStore::new_session() {
+                    self.session = store;
+                }
+                let _ = self.tx.send(AgentEvent::SessionCleared {
+                    session_id: self.session.id.clone(),
+                });
+                self.emit_context_update();
+            }
+            _ => {
+                let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                    "Unknown command '{cmd}'. Type /help."
+                )));
+            }
+        }
+    }
+}

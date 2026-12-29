@@ -1,0 +1,338 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type", default = "default_tool_type")]
+    pub kind: String,
+    pub function: ToolCallFunction,
+}
+
+fn default_tool_type() -> String {
+    "function".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    #[serde(default)]
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default = "Utc::now")]
+    pub timestamp: DateTime<Utc>,
+}
+
+impl Message {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::System,
+            content: content.into(),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::User,
+            content: content.into(),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn assistant(
+        content: impl Into<String>,
+        reasoning: Option<String>,
+        tool_calls: Option<Vec<ToolCall>>,
+    ) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+            reasoning,
+            tool_calls,
+            tool_call_id: None,
+            name: None,
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn tool(
+        tool_call_id: impl Into<String>,
+        name: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+            name: Some(name.into()),
+            timestamp: Utc::now(),
+        }
+    }
+
+    /// Convert to OpenAI chat completions message JSON without extra metadata fields.
+    pub fn to_api_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        let role_str = match self.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        };
+        obj.insert("role".into(), Value::String(role_str.into()));
+        obj.insert("content".into(), Value::String(self.content.clone()));
+        if let Some(calls) = &self.tool_calls {
+            if !calls.is_empty() {
+                obj.insert(
+                    "tool_calls".into(),
+                    serde_json::to_value(calls).unwrap_or(Value::Array(vec![])),
+                );
+            }
+        }
+        if let Some(id) = &self.tool_call_id {
+            obj.insert("tool_call_id".into(), Value::String(id.clone()));
+        }
+        if let Some(name) = &self.name {
+            obj.insert("name".into(), Value::String(name.clone()));
+        }
+        Value::Object(obj)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolSchema {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+impl ToolSchema {
+    pub fn to_openai_json(&self) -> Value {
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TokenBreakdown {
+    pub system_tokens: usize,
+    pub core_tools_tokens: usize,
+    pub lazy_index_tokens: usize,
+    pub loaded_lazy_tokens: usize,
+    pub history_tokens: usize,
+    pub actual_prompt_tokens: Option<usize>,
+}
+
+impl TokenBreakdown {
+    pub fn initial_tokens(&self) -> usize {
+        self.system_tokens + self.core_tools_tokens + self.lazy_index_tokens
+    }
+
+    pub fn estimated_total(&self) -> usize {
+        self.initial_tokens() + self.loaded_lazy_tokens + self.history_tokens
+    }
+
+    pub fn display_total(&self) -> usize {
+        self.actual_prompt_tokens.unwrap_or_else(|| self.estimated_total())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageStats {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+}
+
+impl UsageStats {
+    pub fn add(
+        &mut self,
+        prompt: u64,
+        completion: u64,
+        cached: u64,
+        in_cost: f64,
+        out_cost: f64,
+        cached_cost: f64,
+    ) {
+        let uncached = prompt.saturating_sub(cached);
+        self.prompt_tokens += prompt;
+        self.completion_tokens += completion;
+        self.cached_tokens += cached;
+        self.cost_usd += (uncached as f64 / 1_000_000.0) * in_cost
+            + (cached as f64 / 1_000_000.0) * cached_cost
+            + (completion as f64 / 1_000_000.0) * out_cost;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub diff_preview: Option<String>,
+    pub danger_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolCard {
+    pub id: String,
+    pub name: String,
+    pub args_preview: String,
+    pub status: ToolCardStatus,
+    pub output_preview: String,
+    pub spilled_path: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCardStatus {
+    Running,
+    Done,
+    Error,
+    Denied,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpServerStatus {
+    pub name: String,
+    pub transport: String,
+    pub tool_count: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolListItem {
+    pub name: String,
+    pub hint: String,
+    pub group: String, // "core", "lazy", "browser", "mcp:<name>"
+    pub active: bool,
+    pub last_used_turn: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub loaded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    TurnStarted,
+    StreamDelta(String),
+    ReasoningDelta(String),
+    AssistantMessageComplete {
+        content: String,
+        reasoning: Option<String>,
+    },
+    ToolStarted {
+        id: String,
+        name: String,
+        args_preview: String,
+    },
+    ToolFinished {
+        id: String,
+        name: String,
+        status: ToolCardStatus,
+        output_preview: String,
+        spilled_path: Option<String>,
+        elapsed_ms: u64,
+    },
+    ApprovalNeeded(ApprovalRequest),
+    ContextUpdated {
+        breakdown: TokenBreakdown,
+        usage: UsageStats,
+        active_tools: Vec<ToolListItem>,
+        skills: Vec<SkillSummary>,
+    },
+    McpStatusUpdated(Vec<McpServerStatus>),
+    SystemNotice(String),
+    Error(String),
+    TurnFinished,
+    AutoModeChanged(bool),
+    ModelChanged {
+        model: String,
+        profile: Option<String>,
+        base_url: String,
+    },
+    SessionLoaded {
+        session_id: String,
+        messages: Vec<Message>,
+    },
+    SessionCleared {
+        session_id: String,
+    },
+    ShellEscapeOutput {
+        command: String,
+        output: String,
+        success: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum UiCommand {
+    SendPrompt(String),
+    /// Inject a user message right after the current tool/step finishes (soft interrupt / steer).
+    SteerPrompt(String),
+    RunShellEscape(String),
+    SlashCommand(String),
+    ApprovalResponse {
+        id: String,
+        decision: ApprovalDecision,
+    },
+    CancelTurn,
+    LoadSession(String),
+    UpdateConfig {
+        base_url: String,
+        api_key: String,
+        model: String,
+    },
+}
