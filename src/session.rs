@@ -232,6 +232,21 @@ impl SessionStore {
         items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(items)
     }
+
+    pub fn rename_session(id: &str, new_title: &str) -> Result<()> {
+        let (mut store, msgs) = Self::open_existing(id)?;
+        let clean = new_title.trim().chars().take(60).collect::<String>();
+        store.title = if clean.is_empty() { None } else { Some(clean) };
+        store.rewrite_all(&msgs)
+    }
+
+    pub fn delete_session(id: &str) -> Result<()> {
+        let path = Config::sessions_dir().join(format!("{id}.jsonl"));
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

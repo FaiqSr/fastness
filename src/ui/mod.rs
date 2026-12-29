@@ -5,9 +5,9 @@ use crate::config::Config;
 use crate::session::{SessionInfo, SessionStore};
 use crate::tools::fs_extra::list_workspace_files;
 use crate::types::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, McpServerStatus, Message,
-    ProviderSummary, Role, SkillSummary, TokenBreakdown, ToolCard, ToolCardStatus, ToolListItem,
-    UiCommand, UsageStats,
+    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, DiffFileEntry, McpServerStatus,
+    Message, ProviderSummary, Role, SkillSummary, TokenBreakdown, ToolCard, ToolCardStatus,
+    ToolListItem, UiCommand, UsageStats,
 };
 use crate::ui::markdown::render_markdown;
 use crate::ui::theme::Theme;
@@ -26,7 +26,10 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
 use ratatui::{Frame, Terminal};
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -103,6 +106,35 @@ impl ProviderModalState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffMode {
+    Unified,
+    Split,
+}
+
+#[derive(Debug, Clone)]
+struct DiffViewerState {
+    repo_path: String,
+    files: Vec<DiffFileEntry>,
+    file_idx: usize,
+    scroll_y: u16,
+    mode: DiffMode,
+    focus_files: bool,
+    files_rect: Rect,
+    unified_btn: Rect,
+    split_btn: Rect,
+    // Render cache: prevents re-running syntect on every frame/scroll
+    cached_lines: Vec<Line<'static>>,
+    cached_file_idx: usize,
+    cached_mode: DiffMode,
+    cached_width: usize,
+    // In-viewer `/` search
+    search_active: bool,
+    search_query: String,
+    search_matches: Vec<usize>,
+    search_idx: usize,
+}
+
 #[derive(Debug, Clone)]
 enum ChatItem {
     User(String),
@@ -129,11 +161,12 @@ const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
     ("/use", "Load a skill into context", true),
     ("/plan", "Create a plan in temp (keeps repo clean)", true),
     ("/artifact", "Review artifacts (Open / Accept / Decline)", false),
-    ("/diff", "Show colored git diff (0 LLM tokens)", false),
+    ("/diff", "Full-screen git diff viewer (0 LLM tokens)", false),
     ("/status", "Show git status --short (0 LLM tokens)", false),
+    ("/copy", "Copy last AI reply (or `/copy code`)", false),
     ("/queue", "Manage queued prompts (steer / delete)", false),
     ("/find", "Search & jump in chat history", true),
-    ("/undo", "Revert last write_file / edit_file", false),
+    ("/undo", "Rewind last chat turn & revert its file edits", false),
     ("/compact", "Summarize history & unload lazy tools", false),
     ("/auto", "Toggle ASK / AUTO mode", false),
     ("/model", "Pick model (auto-fetch /models) or pass name", false),
@@ -159,39 +192,69 @@ struct SetupState {
 
 #[derive(Debug, Clone)]
 struct SettingsState {
+    base_url: String,
+    api_key: String,
     model: String,
     reasoning_effort: String, // "" = default, or "low"|"medium"|"high"
     temperature: String,
     top_p: String,
     max_tokens: String,
+    max_context_tokens: String,
+    compact_threshold_ratio: String,
+    max_steps_per_turn: String,
     lazy_unload_turns: String,
     spill_threshold_chars: String,
+    searxng_url: String,
+    chrome_path: String,
+    input_cost_per_1m: String,
+    output_cost_per_1m: String,
+    cached_cost_per_1m: String,
     field: usize,
 }
 
 impl SettingsState {
     fn from_config(cfg: &Config) -> Self {
         Self {
+            base_url: cfg.base_url.clone(),
+            api_key: cfg.api_key.clone(),
             model: cfg.model.clone(),
             reasoning_effort: cfg.reasoning_effort.clone().unwrap_or_default(),
             temperature: cfg.temperature.map(|v| format!("{v:.2}")).unwrap_or_default(),
             top_p: cfg.top_p.map(|v| format!("{v:.2}")).unwrap_or_default(),
             max_tokens: cfg.max_tokens.map(|v| v.to_string()).unwrap_or_default(),
+            max_context_tokens: cfg.max_context_tokens.to_string(),
+            compact_threshold_ratio: format!("{:.2}", cfg.compact_threshold_ratio),
+            max_steps_per_turn: cfg.max_steps_per_turn.to_string(),
             lazy_unload_turns: cfg.lazy_unload_turns.to_string(),
             spill_threshold_chars: cfg.spill_threshold_chars.to_string(),
-            field: 1,
+            searxng_url: cfg.searxng_url.clone().unwrap_or_default(),
+            chrome_path: cfg.chrome_path.clone().unwrap_or_default(),
+            input_cost_per_1m: format!("{}", cfg.input_cost_per_1m),
+            output_cost_per_1m: format!("{}", cfg.output_cost_per_1m),
+            cached_cost_per_1m: format!("{}", cfg.cached_cost_per_1m),
+            field: 3,
         }
     }
 
     fn field_mut(&mut self, idx: usize) -> &mut String {
         match idx {
-            0 => &mut self.model,
-            1 => &mut self.reasoning_effort,
-            2 => &mut self.temperature,
-            3 => &mut self.top_p,
-            4 => &mut self.max_tokens,
-            5 => &mut self.lazy_unload_turns,
-            _ => &mut self.spill_threshold_chars,
+            0 => &mut self.base_url,
+            1 => &mut self.api_key,
+            2 => &mut self.model,
+            3 => &mut self.reasoning_effort,
+            4 => &mut self.temperature,
+            5 => &mut self.top_p,
+            6 => &mut self.max_tokens,
+            7 => &mut self.max_context_tokens,
+            8 => &mut self.compact_threshold_ratio,
+            9 => &mut self.max_steps_per_turn,
+            10 => &mut self.lazy_unload_turns,
+            11 => &mut self.spill_threshold_chars,
+            12 => &mut self.searxng_url,
+            13 => &mut self.chrome_path,
+            14 => &mut self.input_cost_per_1m,
+            15 => &mut self.output_cost_per_1m,
+            _ => &mut self.cached_cost_per_1m,
         }
     }
 }
@@ -257,10 +320,20 @@ pub struct App {
     settings_modal: Option<SettingsState>,
     provider_modal: Option<ProviderModalState>,
     sessions_picker: Option<(Vec<SessionInfo>, usize)>,
+    session_rename: Option<(String, String)>, // (id, buffer)
+    session_confirm_delete: Option<String>,   // session id awaiting second d / y
+    git_branch: Option<String>,
+    git_dirty: usize,
+    git_badge_rect: Rect,
     queue_modal: Option<usize>,
     artifacts: Vec<(String, String)>, // (title, full_path)
     artifact_modal: Option<usize>,
     artifact_viewer: Option<(String, String, u16)>, // (title, content, scroll)
+    artifact_search_active: bool,
+    artifact_search_query: String,
+    artifact_search_matches: Vec<usize>,
+    artifact_search_idx: usize,
+    diff_viewer: Option<DiffViewerState>,
 
     cmd_tx: mpsc::UnboundedSender<UiCommand>,
     evt_rx: mpsc::UnboundedReceiver<AgentEvent>,
@@ -356,10 +429,20 @@ impl App {
             settings_modal: None,
             provider_modal: None,
             sessions_picker: None,
+            session_rename: None,
+            session_confirm_delete: None,
+            git_branch: None,
+            git_dirty: 0,
+            git_badge_rect: Rect::default(),
             queue_modal: None,
             artifacts: Vec::new(),
             artifact_modal: None,
             artifact_viewer: None,
+            artifact_search_active: false,
+            artifact_search_query: String::new(),
+            artifact_search_matches: Vec::new(),
+            artifact_search_idx: 0,
+            diff_viewer: None,
             cmd_tx,
             evt_rx,
             should_quit: false,
@@ -402,15 +485,29 @@ impl App {
 
             tokio::select! {
                 _ = tick.tick() => {
-                    let prev_blink = (self.cursor_tick / 6) % 2;
-                    self.cursor_tick = self.cursor_tick.wrapping_add(1);
-                    let next_blink = (self.cursor_tick / 6) % 2;
-                    if prev_blink != next_blink {
-                        needs_redraw = true;
+                    let has_overlay = self.approval.is_some()
+                        || self.ask_user.is_some()
+                        || self.setup.is_some()
+                        || self.settings_modal.is_some()
+                        || self.provider_modal.is_some()
+                        || self.diff_viewer.is_some()
+                        || self.artifact_modal.is_some()
+                        || self.artifact_viewer.is_some()
+                        || self.queue_modal.is_some()
+                        || self.sessions_picker.is_some();
+                    if !has_overlay {
+                        let prev_blink = (self.cursor_tick / 6) % 2;
+                        self.cursor_tick = self.cursor_tick.wrapping_add(1);
+                        let next_blink = (self.cursor_tick / 6) % 2;
+                        if prev_blink != next_blink {
+                            needs_redraw = true;
+                        }
                     }
                     if self.busy {
                         self.spinner_tick = self.spinner_tick.wrapping_add(1);
-                        needs_redraw = true;
+                        if !has_overlay {
+                            needs_redraw = true;
+                        }
                     }
                 }
                 Some(Ok(evt)) = events.next() => {
@@ -421,7 +518,14 @@ impl App {
                         }
                         Event::Mouse(mouse) => match mouse.kind {
                             MouseEventKind::ScrollUp => {
-                                if let Some((_list, idx)) = self.sessions_picker.as_mut() {
+                                if let Some(dv) = self.diff_viewer.as_mut() {
+                                    if mouse.column >= dv.files_rect.x {
+                                        dv.file_idx = dv.file_idx.saturating_sub(1);
+                                        dv.scroll_y = 0;
+                                    } else {
+                                        dv.scroll_y = dv.scroll_y.saturating_sub(3);
+                                    }
+                                } else if let Some((_list, idx)) = self.sessions_picker.as_mut() {
                                     *idx = idx.saturating_sub(1);
                                 } else if let Some(pm) = self.provider_modal.as_mut() {
                                     match pm.tab {
@@ -436,7 +540,16 @@ impl App {
                                 needs_redraw = true;
                             }
                             MouseEventKind::ScrollDown => {
-                                if let Some((list, idx)) = self.sessions_picker.as_mut() {
+                                if let Some(dv) = self.diff_viewer.as_mut() {
+                                    if mouse.column >= dv.files_rect.x {
+                                        if dv.file_idx + 1 < dv.files.len() {
+                                            dv.file_idx += 1;
+                                            dv.scroll_y = 0;
+                                        }
+                                    } else {
+                                        dv.scroll_y = dv.scroll_y.saturating_add(3);
+                                    }
+                                } else if let Some((list, idx)) = self.sessions_picker.as_mut() {
                                     if *idx + 1 < list.len() {
                                         *idx += 1;
                                     }
@@ -466,6 +579,44 @@ impl App {
                                 needs_redraw = true;
                             }
                             MouseEventKind::Down(MouseButton::Left) => {
+                                if let Some(dv) = self.diff_viewer.as_mut() {
+                                    let in_rect = |r: Rect| {
+                                        mouse.column >= r.x
+                                            && mouse.column < r.x + r.width
+                                            && mouse.row >= r.y
+                                            && mouse.row < r.y + r.height
+                                    };
+                                    if in_rect(dv.unified_btn) {
+                                        dv.mode = DiffMode::Unified;
+                                    } else if in_rect(dv.split_btn) {
+                                        dv.mode = DiffMode::Split;
+                                    } else if mouse.column >= dv.files_rect.x
+                                        && mouse.column < dv.files_rect.x + dv.files_rect.width
+                                        && mouse.row > dv.files_rect.y
+                                        && mouse.row < dv.files_rect.y + dv.files_rect.height.saturating_sub(1)
+                                    {
+                                        let inner_h = dv.files_rect.height.saturating_sub(2) as usize;
+                                        let scroll_start = dv.file_idx.saturating_sub(inner_h.saturating_sub(1));
+                                        let clicked = scroll_start + (mouse.row - dv.files_rect.y - 1) as usize;
+                                        if clicked < dv.files.len() {
+                                            dv.file_idx = clicked;
+                                            dv.scroll_y = 0;
+                                        }
+                                    }
+                                    needs_redraw = true;
+                                    continue;
+                                }
+                                // Click git badge on header bar to open /diff
+                                let gr = self.git_badge_rect;
+                                if mouse.row == gr.y
+                                    && gr.width > 0
+                                    && mouse.column >= gr.x
+                                    && mouse.column < gr.x + gr.width
+                                {
+                                    let _ = self.cmd_tx.send(UiCommand::SlashCommand("/diff".into()));
+                                    needs_redraw = true;
+                                    continue;
+                                }
                                 // Click top-right area of header bar to toggle sidebar
                                 if mouse.row == 0 && mouse.column >= self.chat_rect.x + self.chat_rect.width.saturating_sub(14) {
                                     self.show_inspector = !self.show_inspector;
@@ -656,6 +807,27 @@ impl App {
                     "Artifact ready: {title} — run /artifact to Open, Accept, or Decline"
                 )));
             }
+            AgentEvent::DiffViewerReady { repo_path, files } => {
+                self.diff_viewer = Some(DiffViewerState {
+                    repo_path,
+                    files,
+                    file_idx: 0,
+                    scroll_y: 0,
+                    mode: DiffMode::Unified,
+                    focus_files: false,
+                    files_rect: Rect::default(),
+                    unified_btn: Rect::default(),
+                    split_btn: Rect::default(),
+                    cached_lines: Vec::new(),
+                    cached_file_idx: usize::MAX,
+                    cached_mode: DiffMode::Unified,
+                    cached_width: 0,
+                    search_active: false,
+                    search_query: String::new(),
+                    search_matches: Vec::new(),
+                    search_idx: 0,
+                });
+            }
             AgentEvent::SystemNotice(msg) => {
                 self.items.push(ChatItem::Notice(msg));
             }
@@ -668,9 +840,19 @@ impl App {
                 self.reasoning_buf.clear();
                 self.generating_tool = None;
                 if let Some(next) = self.queued_prompts.pop_front() {
-                    self.items.push(ChatItem::User(next.clone()));
                     self.auto_scroll = true;
-                    let _ = self.cmd_tx.send(UiCommand::SendPrompt(next));
+                    if next.starts_with('/') {
+                        if let Some((cmd_part, _)) = next.split_once(' ') {
+                            let maybe_skill = cmd_part.trim_start_matches('/');
+                            if cmd_part == "/plan" || self.skills.iter().any(|s| s.name == maybe_skill) {
+                                self.items.push(ChatItem::User(next.clone()));
+                            }
+                        }
+                        let _ = self.cmd_tx.send(UiCommand::SlashCommand(next));
+                    } else {
+                        self.items.push(ChatItem::User(next.clone()));
+                        let _ = self.cmd_tx.send(UiCommand::SendPrompt(next));
+                    }
                 }
             }
             AgentEvent::AutoModeChanged(v) => {
@@ -806,6 +988,13 @@ impl App {
             AgentEvent::SessionTitleUpdated(title) => {
                 self.session_title = Some(title);
             }
+            AgentEvent::GitStatusUpdated {
+                branch,
+                dirty_count,
+            } => {
+                self.git_branch = branch;
+                self.git_dirty = dirty_count;
+            }
             AgentEvent::ShellEscapeOutput {
                 command,
                 output,
@@ -884,6 +1073,12 @@ impl App {
         // 1c. /provider / /model overlay
         if self.provider_modal.is_some() {
             self.handle_provider_key(key);
+            return;
+        }
+
+        // 1d. Full-screen /diff viewer
+        if self.diff_viewer.is_some() {
+            self.handle_diff_key(key);
             return;
         }
 
@@ -1117,7 +1312,9 @@ impl App {
                 self.slash_idx = 0;
             }
             KeyCode::Up => {
-                if let Some(idx) = self.history_idx {
+                if let Some(new_pos) = self.move_cursor_up() {
+                    self.cursor_pos = new_pos;
+                } else if let Some(idx) = self.history_idx {
                     if idx > 0 {
                         self.history_idx = Some(idx - 1);
                         self.input = self.input_history[idx - 1].clone();
@@ -1131,7 +1328,9 @@ impl App {
                 }
             }
             KeyCode::Down => {
-                if let Some(idx) = self.history_idx {
+                if let Some(new_pos) = self.move_cursor_down() {
+                    self.cursor_pos = new_pos;
+                } else if let Some(idx) = self.history_idx {
                     if idx + 1 < self.input_history.len() {
                         self.history_idx = Some(idx + 1);
                         self.input = self.input_history[idx + 1].clone();
@@ -1226,7 +1425,7 @@ impl App {
     }
 
     fn handle_settings_key(&mut self, key: KeyEvent) {
-        const NUM_FIELDS: usize = 7;
+        const NUM_FIELDS: usize = 17;
         let Some(state) = self.settings_modal.as_mut() else {
             return;
         };
@@ -1243,7 +1442,7 @@ impl App {
             KeyCode::Left | KeyCode::Right => {
                 let forward = key.code == KeyCode::Right;
                 match state.field {
-                    1 => {
+                    3 => {
                         let choices = ["", "low", "medium", "high"];
                         let cur = choices
                             .iter()
@@ -1256,19 +1455,34 @@ impl App {
                         };
                         state.reasoning_effort = choices[next].to_string();
                     }
-                    2 => {
+                    4 => {
                         let cur = state.temperature.trim().parse::<f32>().unwrap_or(0.7);
                         let delta = if forward { 0.1 } else { -0.1 };
                         let next = (cur + delta).clamp(0.0, 2.0);
                         state.temperature = format!("{next:.2}");
                     }
-                    3 => {
+                    5 => {
                         let cur = state.top_p.trim().parse::<f32>().unwrap_or(1.0);
                         let delta = if forward { 0.05 } else { -0.05 };
                         let next = (cur + delta).clamp(0.05, 1.0);
                         state.top_p = format!("{next:.2}");
                     }
-                    5 => {
+                    7 => {
+                        let cur = state.max_context_tokens.trim().parse::<i64>().unwrap_or(128_000);
+                        let delta = if forward { 8_000 } else { -8_000 };
+                        state.max_context_tokens = (cur + delta).clamp(4_000, 2_000_000).to_string();
+                    }
+                    8 => {
+                        let cur = state.compact_threshold_ratio.trim().parse::<f32>().unwrap_or(0.75);
+                        let delta = if forward { 0.05 } else { -0.05 };
+                        state.compact_threshold_ratio = format!("{:.2}", (cur + delta).clamp(0.3, 0.95));
+                    }
+                    9 => {
+                        let cur = state.max_steps_per_turn.trim().parse::<i32>().unwrap_or(25);
+                        let delta = if forward { 1 } else { -1 };
+                        state.max_steps_per_turn = (cur + delta).clamp(1, 100).to_string();
+                    }
+                    10 => {
                         let cur = state.lazy_unload_turns.trim().parse::<i32>().unwrap_or(4);
                         let delta = if forward { 1 } else { -1 };
                         state.lazy_unload_turns = (cur + delta).clamp(0, 50).to_string();
@@ -1279,7 +1493,10 @@ impl App {
             KeyCode::Backspace => {
                 state.field_mut(state.field).pop();
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 state.field_mut(state.field).push(c);
             }
             KeyCode::Enter => {
@@ -1297,20 +1514,45 @@ impl App {
                         Some(s)
                     }
                 };
+                let max_context_tokens = st.max_context_tokens.trim().parse::<usize>().unwrap_or(128_000).max(4_000);
+                let compact_threshold_ratio = st.compact_threshold_ratio.trim().parse::<f32>().unwrap_or(0.75).clamp(0.3, 0.95);
+                let max_steps_per_turn = st.max_steps_per_turn.trim().parse::<usize>().unwrap_or(25).clamp(1, 100);
                 let lazy_unload_turns = st.lazy_unload_turns.trim().parse::<usize>().unwrap_or(4);
                 let spill_threshold_chars = st
                     .spill_threshold_chars
                     .trim()
                     .parse::<usize>()
                     .unwrap_or(6000);
+                let searxng_url = {
+                    let s = st.searxng_url.trim();
+                    if s.is_empty() { None } else { Some(s.to_string()) }
+                };
+                let chrome_path = {
+                    let s = st.chrome_path.trim();
+                    if s.is_empty() { None } else { Some(s.to_string()) }
+                };
+                let input_cost_per_1m = st.input_cost_per_1m.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+                let output_cost_per_1m = st.output_cost_per_1m.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+                let cached_cost_per_1m = st.cached_cost_per_1m.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+                self.max_context_tokens = max_context_tokens;
                 let _ = self.cmd_tx.send(UiCommand::UpdateModelSettings {
+                    base_url: st.base_url,
+                    api_key: st.api_key,
                     model: st.model,
                     temperature,
                     top_p,
                     max_tokens,
                     reasoning_effort,
+                    max_context_tokens,
+                    compact_threshold_ratio,
+                    max_steps_per_turn,
                     lazy_unload_turns,
                     spill_threshold_chars,
+                    searxng_url,
+                    chrome_path,
+                    input_cost_per_1m,
+                    output_cost_per_1m,
+                    cached_cost_per_1m,
                 });
             }
             _ => {}
@@ -1482,13 +1724,63 @@ impl App {
     }
 
     fn handle_artifact_viewer_key(&mut self, key: KeyEvent) {
-        let Some((title, _content, scroll)) = self.artifact_viewer.as_mut() else {
+        let Some((title, content, scroll)) = self.artifact_viewer.as_mut() else {
             return;
         };
+        if self.artifact_search_active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.artifact_search_active = false;
+                }
+                KeyCode::Enter => {
+                    self.artifact_search_active = false;
+                    let q = self.artifact_search_query.trim().to_lowercase();
+                    self.artifact_search_matches.clear();
+                    self.artifact_search_idx = 0;
+                    if !q.is_empty() {
+                        for (i, line) in content.lines().enumerate() {
+                            if line.to_lowercase().contains(&q) {
+                                self.artifact_search_matches.push(i);
+                            }
+                        }
+                        if let Some(&first) = self.artifact_search_matches.first() {
+                            *scroll = first.saturating_sub(2) as u16;
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.artifact_search_query.pop();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.artifact_search_query.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
         let title_owned = title.clone();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.artifact_viewer = None;
+                self.artifact_search_active = false;
+                self.artifact_search_matches.clear();
+            }
+            KeyCode::Char('/') => {
+                self.artifact_search_active = true;
+                self.artifact_search_query.clear();
+            }
+            KeyCode::Char('n') if !self.artifact_search_matches.is_empty() => {
+                self.artifact_search_idx =
+                    (self.artifact_search_idx + 1) % self.artifact_search_matches.len();
+                *scroll = self.artifact_search_matches[self.artifact_search_idx].saturating_sub(2) as u16;
+            }
+            KeyCode::Char('N') if !self.artifact_search_matches.is_empty() => {
+                let len = self.artifact_search_matches.len();
+                self.artifact_search_idx = (self.artifact_search_idx + len - 1) % len;
+                *scroll = self.artifact_search_matches[self.artifact_search_idx].saturating_sub(2) as u16;
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 *scroll = scroll.saturating_sub(2);
@@ -1790,6 +2082,66 @@ impl App {
     }
 
     fn handle_sessions_key(&mut self, key: KeyEvent) {
+        // 1. Inline rename prompt takes priority
+        if let Some((sid, mut buf)) = self.session_rename.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    // Cancelled
+                }
+                KeyCode::Enter => {
+                    let clean = buf.trim().to_string();
+                    if let Some((list, _)) = self.sessions_picker.as_mut() {
+                        if let Some(s) = list.iter_mut().find(|x| x.id == sid) {
+                            s.title = if clean.is_empty() {
+                                None
+                            } else {
+                                Some(clean.clone())
+                            };
+                        }
+                    }
+                    let _ = self
+                        .cmd_tx
+                        .send(UiCommand::RenameSession { id: sid, title: clean });
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    self.session_rename = Some((sid, buf));
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    buf.push(c);
+                    self.session_rename = Some((sid, buf));
+                }
+                _ => {
+                    self.session_rename = Some((sid, buf));
+                }
+            }
+            return;
+        }
+
+        // 2. Delete confirmation (d twice or y)
+        if let Some(confirm_id) = self.session_confirm_delete.take() {
+            match key.code {
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    let _ = self.cmd_tx.send(UiCommand::DeleteSession(confirm_id.clone()));
+                    if let Some((list, idx)) = self.sessions_picker.as_mut() {
+                        list.retain(|s| s.id != confirm_id);
+                        if list.is_empty() {
+                            self.sessions_picker = None;
+                        } else if *idx >= list.len() {
+                            *idx = list.len() - 1;
+                        }
+                    }
+                }
+                _ => {
+                    // Any other key cancels delete confirmation
+                }
+            }
+            return;
+        }
+
         let Some((list, idx)) = self.sessions_picker.as_mut() else {
             return;
         };
@@ -1803,6 +2155,17 @@ impl App {
             KeyCode::Down => {
                 if *idx + 1 < list.len() {
                     *idx += 1;
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                if let Some(s) = list.get(*idx) {
+                    let init = s.title.clone().unwrap_or_default();
+                    self.session_rename = Some((s.id.clone(), init));
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                if let Some(s) = list.get(*idx) {
+                    self.session_confirm_delete = Some(s.id.clone());
                 }
             }
             KeyCode::Enter => {
@@ -1874,6 +2237,47 @@ impl App {
         pos + idx
     }
 
+    fn move_cursor_up(&self) -> Option<usize> {
+        let pos = self.cursor_pos.min(self.input.len());
+        let line_start = self.current_line_start();
+        if line_start == 0 {
+            return None;
+        }
+        let col_chars = self.input[line_start..pos].chars().count();
+        let prev_line_end = line_start - 1;
+        let prev_line_start = self.input[..prev_line_end]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let offset = self.input[prev_line_start..prev_line_end]
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(prev_line_end - prev_line_start);
+        Some(prev_line_start + offset)
+    }
+
+    fn move_cursor_down(&self) -> Option<usize> {
+        let pos = self.cursor_pos.min(self.input.len());
+        let line_start = self.current_line_start();
+        let line_end = self.current_line_end();
+        if line_end >= self.input.len() {
+            return None;
+        }
+        let col_chars = self.input[line_start..pos].chars().count();
+        let next_line_start = line_end + 1;
+        let next_line_end = self.input[next_line_start..]
+            .find('\n')
+            .map(|i| next_line_start + i)
+            .unwrap_or(self.input.len());
+        let offset = self.input[next_line_start..next_line_end]
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(next_line_end - next_line_start);
+        Some(next_line_start + offset)
+    }
+
     fn current_line_start(&self) -> usize {
         let pos = self.cursor_pos.min(self.input.len());
         self.input[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0)
@@ -1925,6 +2329,38 @@ impl App {
             self.items.push(ChatItem::Notice(format!(
                 "Reasoning blocks: {}",
                 if self.expand_thinking { "expanded" } else { "collapsed" }
+            )));
+            return;
+        }
+        if trimmed == "/copy" || trimmed == "/copy code" {
+            let code_only = trimmed == "/copy code";
+            let last = self.items.iter().rev().find_map(|it| match it {
+                ChatItem::Assistant { content, .. } if !content.trim().is_empty() => Some(content),
+                _ => None,
+            });
+            let Some(text) = last else {
+                self.items
+                    .push(ChatItem::Notice("Nothing to copy yet.".into()));
+                return;
+            };
+            let payload = if code_only {
+                match extract_last_code_block(text) {
+                    Some(code) => code,
+                    None => {
+                        self.items.push(ChatItem::Notice(
+                            "No code block found in the last AI reply.".into(),
+                        ));
+                        return;
+                    }
+                }
+            } else {
+                text.clone()
+            };
+            let via = copy_to_clipboard(&payload);
+            let label = if code_only { "code block" } else { "reply" };
+            self.items.push(ChatItem::Notice(format!(
+                "Copied last {label} ({} chars) via {via}.",
+                payload.chars().count()
             )));
             return;
         }
@@ -1999,6 +2435,28 @@ impl App {
             return;
         }
         if trimmed.starts_with('/') {
+            let head = trimmed.split_whitespace().next().unwrap_or("");
+            let is_instant = matches!(
+                head,
+                "/diff"
+                    | "/status"
+                    | "/help"
+                    | "/tools"
+                    | "/skills"
+                    | "/mcp"
+                    | "/provider"
+                    | "/providers"
+                    | "/model"
+                    | "/auto"
+            );
+            if self.busy && !is_instant {
+                self.queued_prompts.push_back(trimmed.clone());
+                let pos = self.queued_prompts.len();
+                self.items.push(ChatItem::Notice(format!(
+                    "Queued (#{pos}): {trimmed} (auto-runs after current turn)"
+                )));
+                return;
+            }
             // Show `/plan ...` and `/<skill> ...` in chat as user bubbles
             if let Some((cmd_part, _rest)) = trimmed.split_once(' ') {
                 let maybe_skill = cmd_part.trim_start_matches('/');
@@ -2011,11 +2469,11 @@ impl App {
         }
 
         if self.busy {
-            self.queued_prompts.push_back(trimmed.clone());
-            let pos = self.queued_prompts.len();
-            self.items.push(ChatItem::Notice(format!(
-                "Queued (#{pos}): {trimmed} (auto-sends after turn · Ctrl+F force send)"
-            )));
+            self.items.push(ChatItem::User(trimmed.clone()));
+            self.items.push(ChatItem::Notice(
+                "Sent — will enter right after current step/tool finishes.".into(),
+            ));
+            let _ = self.cmd_tx.send(UiCommand::SteerPrompt(trimmed));
             return;
         }
 
@@ -2092,6 +2550,8 @@ impl App {
             self.render_settings_modal(f, area);
         } else if self.provider_modal.is_some() {
             self.render_provider_modal(f, area);
+        } else if self.diff_viewer.is_some() {
+            self.render_diff_viewer(f, area);
         } else if self.artifact_viewer.is_some() {
             self.render_artifact_viewer(f, area);
         } else if self.artifact_modal.is_some() {
@@ -2103,7 +2563,7 @@ impl App {
         }
     }
 
-    fn render_header(&self, f: &mut Frame, area: Rect) {
+    fn render_header(&mut self, f: &mut Frame, area: Rect) {
         let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let mode_badge = if self.auto_mode {
             Span::styled(" AUTO ", Style::default().fg(Color::Black).bg(Theme::WARN).add_modifier(Modifier::BOLD))
@@ -2145,7 +2605,26 @@ impl App {
         } else {
             Span::styled(" [◀ info]", Theme::accent_bold())
         };
-        let line = Line::from(vec![
+        let git_text = self.git_branch.as_ref().map(|b| {
+            if self.git_dirty > 0 {
+                format!(" {b} · {}Δ ", self.git_dirty)
+            } else {
+                format!(" {b} ")
+            }
+        });
+        let git_color = if self.git_dirty > 0 {
+            Theme::WARN
+        } else {
+            Theme::OK
+        };
+        let prefix_str = format!(
+            " fastness │ {model_label} │ {} {} │ init: ~{init_tok} tok │ ctx: {}/{}k{cost_str} │ #{session_label} │",
+            if self.auto_mode { " AUTO " } else { " ASK " },
+            if self.plan_mode { " PLAN " } else { " BUILD " },
+            format_k(total_tok),
+            self.max_context_tokens / 1000,
+        );
+        let mut spans = vec![
             Span::styled(" fastness", Style::default().fg(Theme::ACCENT).add_modifier(Modifier::BOLD)),
             busy_span,
             Span::styled(format!("│ {model_label} │ "), Theme::muted()),
@@ -2160,8 +2639,24 @@ impl App {
                 ),
                 Theme::muted(),
             ),
-            sidebar_btn,
-        ]);
+        ];
+        self.git_badge_rect = Rect::default();
+        if let Some(ref gt) = git_text {
+            let x = area.x + prefix_str.chars().count() as u16;
+            self.git_badge_rect = Rect {
+                x,
+                y: area.y,
+                width: gt.chars().count() as u16,
+                height: 1,
+            };
+            spans.push(Span::styled(
+                gt.clone(),
+                Style::default().fg(git_color).bg(Theme::BG_CARD),
+            ));
+            spans.push(Span::styled("│", Theme::muted()));
+        }
+        spans.push(sidebar_btn);
+        let line = Line::from(spans);
 
         let bar = Paragraph::new(line).style(Style::default().bg(Theme::BG_BAR));
         f.render_widget(bar, area);
@@ -2213,6 +2708,14 @@ impl App {
                 let mut item_lines: Vec<Line<'static>> = Vec::new();
                 match item {
                     ChatItem::User(text) => {
+                        if i > 0 {
+                            item_lines.push(Line::raw(""));
+                            let div_w = inner_width.saturating_sub(2).max(10);
+                            item_lines.push(Line::from(Span::styled(
+                                format!("  {}", "─".repeat(div_w)),
+                                Style::default().fg(Color::Rgb(42, 48, 62)),
+                            )));
+                        }
                         item_lines.push(Line::raw(""));
                         item_lines.push(Line::from(vec![
                             Span::styled("❯ ", Theme::accent_bold()),
@@ -2655,6 +3158,17 @@ impl App {
 
         let para = Paragraph::new(visible).block(block);
         f.render_widget(para, area);
+
+        if visual_lines > inner_height {
+            let mut sb_state = ScrollbarState::new(visual_lines.saturating_sub(inner_height))
+                .position(self.scroll_offset as usize);
+            let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("▐")
+                .track_symbol(Some("│"))
+                .thumb_style(Style::default().fg(Color::Rgb(78, 92, 118)))
+                .track_style(Style::default().fg(Color::Rgb(34, 40, 52)));
+            f.render_stateful_widget(sb, area, &mut sb_state);
+        }
     }
 
     fn render_inspector(&self, f: &mut Frame, area: Rect) {
@@ -2796,10 +3310,10 @@ impl App {
         };
         let title = if self.busy {
             if self.queued_prompts.is_empty() {
-                " Running… (Enter queues · Ctrl+F steer after step · Esc stop) ".to_string()
+                " Running… (Enter steers after step · Esc stop) ".to_string()
             } else {
                 format!(
-                    " Running… ({} queued · Ctrl+F steer after step · Esc stop) ",
+                    " Running… (Enter steers · {} cmd queued · Esc stop) ",
                     self.queued_prompts.len()
                 )
             }
@@ -2811,6 +3325,7 @@ impl App {
             && self.setup.is_none()
             && self.settings_modal.is_none()
             && self.provider_modal.is_none()
+            && self.diff_viewer.is_none()
             && self.artifact_modal.is_none()
             && self.artifact_viewer.is_none()
             && self.queue_modal.is_none()
@@ -3070,7 +3585,7 @@ impl App {
         lines.push(Line::from(vec![
             Span::styled(" Tool : ", Theme::muted()),
             Span::styled(req.tool_name, Theme::accent_bold()),
-            Span::styled("   Target: ", Theme::muted()),
+            Span::styled("   Aksi: ", Theme::muted()),
             Span::styled(
                 req.summary,
                 Style::default()
@@ -3333,19 +3848,35 @@ impl App {
                 v.to_string()
             }
         };
+        let masked_key = if state.api_key.is_empty() {
+            "(empty — env/local)".to_string()
+        } else if state.field == 1 {
+            format!("{} ({} chars)", "•".repeat(state.api_key.chars().count().min(18)), state.api_key.chars().count())
+        } else {
+            "•".repeat(state.api_key.chars().count().min(20))
+        };
+
+        let section = |title: &str| {
+            Line::from(Span::styled(
+                format!(" ── {title} ──"),
+                Style::default()
+                    .fg(Theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        };
 
         let row = |idx: usize, label: &str, val: String, hint: &str| {
             let active = state.field == idx;
-            let prefix = if active { "▸ " } else { "  " };
+            let prefix = if active { " ▸ " } else { "   " };
             let st = if active {
                 Theme::accent_bold()
             } else {
                 Theme::text()
             };
             Line::from(vec![
-                Span::styled(format!("{prefix}{label:<18}: "), st),
+                Span::styled(format!("{prefix}{label:<20}: "), st),
                 Span::styled(
-                    format!("{val:<22}"),
+                    format!("{val:<34}"),
                     if active {
                         Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
                     } else {
@@ -3356,19 +3887,36 @@ impl App {
             ])
         };
 
-        let lines = vec![
+        let all_lines = vec![
             Line::from(Span::styled(
-                " Model & generation parameters (saved to ~/.config/fastness/config.toml)",
+                " All fastness settings (saved to ~/.config/fastness/config.toml)",
                 Theme::muted(),
             )),
             Line::raw(""),
-            row(0, "Model", state.model.clone(), "type"),
-            row(1, "Reasoning Effort", display_val(&state.reasoning_effort), "←/→ low|medium|high"),
-            row(2, "Temperature", display_val(&state.temperature), "←/→ 0.0–2.0"),
-            row(3, "Top P", display_val(&state.top_p), "←/→ 0.05–1.0"),
-            row(4, "Max Tokens", display_val(&state.max_tokens), "type"),
-            row(5, "Lazy Unload Turns", state.lazy_unload_turns.clone(), "←/→ 0=never"),
-            row(6, "Spill Threshold", state.spill_threshold_chars.clone(), "chars"),
+            section("Provider & Model"),
+            row(0, "Base URL", state.base_url.clone(), "OpenAI /v1 URL"),
+            row(1, "API Key", masked_key, "type (masked)"),
+            row(2, "Model", state.model.clone(), "type (or /model)"),
+            Line::raw(""),
+            section("Generation"),
+            row(3, "Reasoning Effort", display_val(&state.reasoning_effort), "←/→ low|medium|high"),
+            row(4, "Temperature", display_val(&state.temperature), "←/→ 0.0–2.0"),
+            row(5, "Top P", display_val(&state.top_p), "←/→ 0.05–1.0"),
+            row(6, "Max Tokens", display_val(&state.max_tokens), "type (blank=default)"),
+            Line::raw(""),
+            section("Context & Agent"),
+            row(7, "Max Context Tokens", state.max_context_tokens.clone(), "←/→ ±8000"),
+            row(8, "Compact Threshold", state.compact_threshold_ratio.clone(), "←/→ 0.30–0.95"),
+            row(9, "Max Steps / Turn", state.max_steps_per_turn.clone(), "←/→ 1–100"),
+            row(10, "Lazy Unload Turns", state.lazy_unload_turns.clone(), "←/→ 0=never"),
+            row(11, "Spill Threshold", state.spill_threshold_chars.clone(), "chars"),
+            Line::raw(""),
+            section("Web, Browser & Cost"),
+            row(12, "SearXNG URL", display_val(&state.searxng_url), "optional self-hosted"),
+            row(13, "Chrome Path", display_val(&state.chrome_path), "optional auto-detect"),
+            row(14, "Input Cost / 1M ($)", state.input_cost_per_1m.clone(), "USD"),
+            row(15, "Output Cost / 1M ($)", state.output_cost_per_1m.clone(), "USD"),
+            row(16, "Cached Cost / 1M ($)", state.cached_cost_per_1m.clone(), "USD"),
             Line::raw(""),
             Line::from(Span::styled(
                 " [↑↓/Tab] Field   [←→] Adjust   [Enter] Save & apply   [Esc] Cancel",
@@ -3376,14 +3924,30 @@ impl App {
             )),
         ];
 
+        // Scroll cleanly if terminal height is shorter than all sections
+        let inner_h = rect.height.saturating_sub(2) as usize;
+        let focus_line = match state.field {
+            0..=2 => 3 + state.field,
+            3..=6 => 8 + (state.field - 3),
+            7..=11 => 14 + (state.field - 7),
+            _ => 21 + (state.field - 12),
+        };
+        let scroll_y = if focus_line + 2 >= inner_h {
+            (focus_line + 2).saturating_sub(inner_h) as u16
+        } else {
+            0
+        };
+
         f.render_widget(
-            Paragraph::new(lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Theme::border_focus())
-                    .style(Style::default().bg(Theme::BG_MODAL))
-                    .title(" /settings — Model Settings "),
-            ),
+            Paragraph::new(all_lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Theme::border_focus())
+                        .style(Style::default().bg(Theme::BG_MODAL))
+                        .title(" /settings — Configuration "),
+                )
+                .scroll((scroll_y, 0)),
             rect,
         );
     }
@@ -3527,6 +4091,341 @@ impl App {
         );
     }
 
+    fn handle_diff_key(&mut self, key: KeyEvent) {
+        let Some(dv) = self.diff_viewer.as_mut() else {
+            return;
+        };
+        if dv.search_active {
+            match key.code {
+                KeyCode::Esc => {
+                    dv.search_active = false;
+                }
+                KeyCode::Enter => {
+                    dv.search_active = false;
+                    let q = dv.search_query.trim().to_lowercase();
+                    dv.search_matches.clear();
+                    dv.search_idx = 0;
+                    if !q.is_empty() {
+                        for (i, line) in dv.cached_lines.iter().enumerate() {
+                            let plain: String =
+                                line.spans.iter().map(|s| s.content.as_ref()).collect();
+                            if plain.to_lowercase().contains(&q) {
+                                dv.search_matches.push(i);
+                            }
+                        }
+                        if let Some(&first) = dv.search_matches.first() {
+                            dv.scroll_y = first.saturating_sub(2) as u16;
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    dv.search_query.pop();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    dv.search_query.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.diff_viewer = None;
+            }
+            KeyCode::Char('/') => {
+                dv.search_active = true;
+                dv.search_query.clear();
+            }
+            KeyCode::Char('n') if !dv.search_matches.is_empty() => {
+                dv.search_idx = (dv.search_idx + 1) % dv.search_matches.len();
+                dv.scroll_y = dv.search_matches[dv.search_idx].saturating_sub(2) as u16;
+            }
+            KeyCode::Char('N') if !dv.search_matches.is_empty() => {
+                let len = dv.search_matches.len();
+                dv.search_idx = (dv.search_idx + len - 1) % len;
+                dv.scroll_y = dv.search_matches[dv.search_idx].saturating_sub(2) as u16;
+            }
+            KeyCode::Char('m') | KeyCode::Char('v') => {
+                dv.mode = match dv.mode {
+                    DiffMode::Unified => DiffMode::Split,
+                    DiffMode::Split => DiffMode::Unified,
+                };
+            }
+            KeyCode::Char('r') => {
+                let _ = self.cmd_tx.send(UiCommand::SlashCommand("/diff".into()));
+            }
+            KeyCode::Up => {
+                if dv.focus_files {
+                    if dv.file_idx > 0 {
+                        dv.file_idx -= 1;
+                        dv.scroll_y = 0;
+                    }
+                } else {
+                    dv.scroll_y = dv.scroll_y.saturating_sub(2);
+                }
+            }
+            KeyCode::Down => {
+                if dv.focus_files {
+                    if dv.file_idx + 1 < dv.files.len() {
+                        dv.file_idx += 1;
+                        dv.scroll_y = 0;
+                    }
+                } else {
+                    dv.scroll_y = dv.scroll_y.saturating_add(2);
+                }
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                dv.focus_files = !dv.focus_files;
+            }
+            KeyCode::PageUp => {
+                dv.scroll_y = dv.scroll_y.saturating_sub(14);
+            }
+            KeyCode::PageDown => {
+                dv.scroll_y = dv.scroll_y.saturating_add(14);
+            }
+            KeyCode::Char('j') | KeyCode::Right | KeyCode::Char(']') => {
+                if dv.file_idx + 1 < dv.files.len() {
+                    dv.file_idx += 1;
+                    dv.scroll_y = 0;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Left | KeyCode::Char('[') => {
+                if dv.file_idx > 0 {
+                    dv.file_idx -= 1;
+                    dv.scroll_y = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_diff_viewer(&mut self, f: &mut Frame, area: Rect) {
+        let Some(dv) = self.diff_viewer.as_mut() else {
+            return;
+        };
+        f.render_widget(Clear, area);
+
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(area);
+
+        // Top bar with mode toggles on the RIGHT
+        let top = rows[0];
+        let repo_label = std::path::Path::new(&dv.repo_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&dv.repo_path);
+        let unified_label = " Unified ";
+        let split_label = " Split ";
+        let btn_total = (unified_label.len() + 1 + split_label.len() + 1) as u16;
+        let btn_x = top.x + top.width.saturating_sub(btn_total);
+        dv.unified_btn = Rect {
+            x: btn_x,
+            y: top.y,
+            width: unified_label.len() as u16,
+            height: 1,
+        };
+        dv.split_btn = Rect {
+            x: btn_x + unified_label.len() as u16 + 1,
+            y: top.y,
+            width: split_label.len() as u16,
+            height: 1,
+        };
+
+        let left_text = format!(
+            " Diff — {repo_label} ({} files)   [↑↓] Scroll  [j/k] File  [m] Mode  [r] Refresh  [Esc] Close",
+            dv.files.len()
+        );
+        let left_w = btn_x.saturating_sub(top.x) as usize;
+        let left_clipped: String = left_text.chars().take(left_w).collect();
+        let gap = left_w.saturating_sub(left_clipped.chars().count());
+
+        let active_pill = Style::default()
+            .fg(Color::Black)
+            .bg(Theme::ACCENT)
+            .add_modifier(Modifier::BOLD);
+        let inactive_pill = Style::default()
+            .fg(Theme::TEXT_MUTED)
+            .bg(Theme::BG_CARD);
+
+        let top_line = Line::from(vec![
+            Span::styled(
+                format!("{left_clipped}{}", " ".repeat(gap)),
+                Style::default().fg(Theme::TEXT).bg(Theme::BG_BAR),
+            ),
+            Span::styled(
+                unified_label,
+                if dv.mode == DiffMode::Unified {
+                    active_pill
+                } else {
+                    inactive_pill
+                },
+            ),
+            Span::styled(" ", Style::default().bg(Theme::BG_BAR)),
+            Span::styled(
+                split_label,
+                if dv.mode == DiffMode::Split {
+                    active_pill
+                } else {
+                    inactive_pill
+                },
+            ),
+            Span::styled(" ", Style::default().bg(Theme::BG_BAR)),
+        ]);
+        f.render_widget(Paragraph::new(top_line), top);
+
+        // Body: LEFT = diff view, RIGHT = file picker list
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(36), Constraint::Length(34.min(area.width / 3).max(22))])
+            .split(rows[1]);
+        let diff_rect = body[0];
+        let files_rect = body[1];
+        dv.files_rect = files_rect;
+
+        // Render left diff pane
+        let selected = dv.file_idx.min(dv.files.len().saturating_sub(1));
+        let cur_file = dv.files.get(selected);
+        let diff_title = if dv.search_active {
+            format!(" /{}|  [Enter] Jump  [Esc] Cancel ", dv.search_query)
+        } else if !dv.search_matches.is_empty() {
+            format!(
+                " {}  [match {}/{} — n/N] ",
+                cur_file.map(|f| f.path.as_str()).unwrap_or("Diff"),
+                dv.search_idx + 1,
+                dv.search_matches.len()
+            )
+        } else {
+            match cur_file {
+                Some(fe) => format!(" {}  (+{} / -{})  [/] Search ", fe.path, fe.added, fe.removed),
+                None => " Diff ".to_string(),
+            }
+        };
+        let inner_w = diff_rect.width.saturating_sub(2) as usize;
+        let inner_diff_h = diff_rect.height.saturating_sub(2) as usize;
+        // Rebuild highlighted diff cache ONLY when file, mode, or width actually changes
+        if dv.cached_file_idx != selected
+            || dv.cached_mode != dv.mode
+            || dv.cached_width != inner_w
+        {
+            dv.cached_lines = match cur_file {
+                Some(fe) => match dv.mode {
+                    DiffMode::Unified => render_diff_unified(&fe.diff_text, &fe.path),
+                    DiffMode::Split => render_diff_split(&fe.diff_text, &fe.path, inner_w),
+                },
+                None => vec![Line::from(Span::styled(" (no diff)", Theme::muted()))],
+            };
+            dv.cached_file_idx = selected;
+            dv.cached_mode = dv.mode;
+            dv.cached_width = inner_w;
+        }
+        let total_diff_lines = dv.cached_lines.len();
+        let max_scroll = total_diff_lines.saturating_sub(inner_diff_h) as u16;
+        dv.scroll_y = dv.scroll_y.min(max_scroll);
+        // True O(viewport_height) slice for huge diffs!
+        let start = dv.scroll_y as usize;
+        let end = (start + inner_diff_h).min(total_diff_lines);
+        let visible_diff: Vec<Line<'static>> = dv.cached_lines[start..end].to_vec();
+
+        let diff_border = if dv.focus_files {
+            Theme::border()
+        } else {
+            Theme::border_focus()
+        };
+        let files_border = if dv.focus_files {
+            Theme::border_focus()
+        } else {
+            Theme::border()
+        };
+        f.render_widget(
+            Paragraph::new(visible_diff).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(diff_border)
+                    .style(Style::default().bg(Theme::BG_MODAL))
+                    .title(diff_title),
+            ),
+            diff_rect,
+        );
+        if total_diff_lines > inner_diff_h {
+            let mut sb_state = ScrollbarState::new(total_diff_lines.saturating_sub(inner_diff_h))
+                .position(dv.scroll_y as usize);
+            let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("▐")
+                .track_symbol(Some("│"))
+                .thumb_style(Style::default().fg(Color::Rgb(78, 92, 118)))
+                .track_style(Style::default().fg(Color::Rgb(34, 40, 52)));
+            f.render_stateful_widget(sb, diff_rect, &mut sb_state);
+        }
+
+        // Render right file list pane
+        let inner_h = files_rect.height.saturating_sub(2) as usize;
+        let scroll_start = selected.saturating_sub(inner_h.saturating_sub(1));
+        let file_items: Vec<ListItem> = dv
+            .files
+            .iter()
+            .enumerate()
+            .skip(scroll_start)
+            .take(inner_h)
+            .map(|(i, fe)| {
+                let is_sel = i == selected;
+                let counts = format!("+{}/-{}", fe.added, fe.removed);
+                let avail = files_rect
+                    .width
+                    .saturating_sub(4 + counts.len() as u16) as usize;
+                let short_path = if fe.path.chars().count() > avail {
+                    let tail: String = fe
+                        .path
+                        .chars()
+                        .rev()
+                        .take(avail.saturating_sub(1))
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    format!("…{tail}")
+                } else {
+                    fe.path.clone()
+                };
+                let pad = avail.saturating_sub(short_path.chars().count());
+                let bg = if is_sel {
+                    Color::Rgb(42, 46, 66)
+                } else {
+                    Theme::BG_MODAL
+                };
+                let name_style = if is_sel {
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Theme::TEXT).bg(bg)
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {short_path}{} ", " ".repeat(pad)), name_style),
+                    Span::styled(
+                        format!("{counts} "),
+                        Style::default().fg(Theme::OK).bg(bg),
+                    ),
+                ]))
+            })
+            .collect();
+        f.render_widget(
+            List::new(file_items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(files_border)
+                    .style(Style::default().bg(Theme::BG_MODAL))
+                    .title(format!(" Files ({}) ", dv.files.len())),
+            ),
+            files_rect,
+        );
+    }
+
     fn render_artifact_viewer(&self, f: &mut Frame, area: Rect) {
         let Some((title, content, scroll)) = &self.artifact_viewer else {
             return;
@@ -3534,26 +4433,49 @@ impl App {
         let rect = area;
         f.render_widget(Clear, rect);
         let rendered = render_markdown(content, " ");
+        let total_lines = rendered.len();
+        let inner_h = rect.height.saturating_sub(2) as usize;
+        let title_str = if self.artifact_search_active {
+            format!(" {title} — /{}|  [Enter] Jump  [Esc] Cancel ", self.artifact_search_query)
+        } else if !self.artifact_search_matches.is_empty() {
+            format!(
+                " {title} — [match {}/{} — n/N]  [A] Accept  [D] Decline  [Esc] Close ",
+                self.artifact_search_idx + 1,
+                self.artifact_search_matches.len()
+            )
+        } else {
+            format!(
+                " {title} — [↑↓/PgUp/Dn] Scroll  [/] Search  [A] Accept  [D] Decline  [Esc] Close "
+            )
+        };
         let p = Paragraph::new(rendered)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Theme::border_focus())
                     .style(Style::default().bg(Theme::BG_MODAL))
-                    .title(format!(
-                        " {title} — [↑↓/PgUp/Dn] Scroll  [A] Accept  [D] Decline  [Esc] Close "
-                    )),
+                    .title(title_str),
             )
             .wrap(Wrap { trim: false })
             .scroll((*scroll, 0));
         f.render_widget(p, rect);
+        if total_lines > inner_h {
+            let mut sb_state = ScrollbarState::new(total_lines.saturating_sub(inner_h))
+                .position(*scroll as usize);
+            let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("▐")
+                .track_symbol(Some("│"))
+                .thumb_style(Style::default().fg(Color::Rgb(78, 92, 118)))
+                .track_style(Style::default().fg(Color::Rgb(34, 40, 52)));
+            f.render_stateful_widget(sb, rect, &mut sb_state);
+        }
     }
 
     fn render_queue_modal(&self, f: &mut Frame, area: Rect) {
         let Some(selected) = self.queue_modal else {
             return;
         };
-        let rect = centered_rect(area, 72.min(area.width.saturating_sub(4)), 14);
+        let rect = area;
         f.render_widget(Clear, rect);
         let items: Vec<ListItem> = self
             .queued_prompts
@@ -3585,10 +4507,9 @@ impl App {
         let Some((list, idx)) = &self.sessions_picker else {
             return;
         };
-        let modal_h = 16.min(area.height.saturating_sub(4)).max(6);
-        let rect = centered_rect(area, 76.min(area.width.saturating_sub(4)), modal_h);
+        let rect = area;
         f.render_widget(Clear, rect);
-        let inner_h = modal_h.saturating_sub(2) as usize;
+        let inner_h = rect.height.saturating_sub(2) as usize;
         let selected = (*idx).min(list.len().saturating_sub(1));
         let scroll_start = selected.saturating_sub(inner_h.saturating_sub(1));
 
@@ -3613,14 +4534,31 @@ impl App {
                     .and_then(|n| n.to_str())
                     .map(|n| format!("[{n}] "))
                     .unwrap_or_default();
-                let label = s
-                    .title
-                    .as_deref()
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or(&s.preview);
+                let label = if let Some((ref rid, ref buf)) = self.session_rename {
+                    if s.id == *rid {
+                        format!("{buf}|")
+                    } else {
+                        s.title
+                            .as_deref()
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or(&s.preview)
+                            .to_string()
+                    }
+                } else {
+                    s.title
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or(&s.preview)
+                        .to_string()
+                };
+                let warn_suffix = if self.session_confirm_delete.as_deref() == Some(s.id.as_str()) {
+                    "   [press d/y to DELETE, Esc cancel]"
+                } else {
+                    ""
+                };
                 ListItem::new(Span::styled(
                     format!(
-                        " {}  ({:>2})  {dir_tag}{label}",
+                        " {}  ({:>2})  {dir_tag}{label}{warn_suffix}",
                         s.id, s.message_count
                     ),
                     st,
@@ -3863,6 +4801,306 @@ fn wrap_input_lines(
     rows.push(Line::from(cur_spans));
 
     (rows, cursor_row)
+}
+
+fn extract_last_code_block(md: &str) -> Option<String> {
+    let mut in_block = false;
+    let mut cur: Vec<&str> = Vec::new();
+    let mut last: Option<String> = None;
+    for line in md.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_block {
+                last = Some(cur.join("\n"));
+                cur.clear();
+                in_block = false;
+            } else {
+                in_block = true;
+            }
+        } else if in_block {
+            cur.push(line);
+        }
+    }
+    last
+}
+
+fn copy_to_clipboard(text: &str) -> &'static str {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                return bin;
+            }
+        }
+    }
+    // OSC 52 fallback (works in Ghostty, Kitty, Alacritty, WezTerm, tmux, SSH)
+    let b64 = base64_encode(text.as_bytes());
+    let mut out = io::stdout();
+    let _ = write!(out, "\x1b]52;c;{b64}\x07");
+    let _ = out.flush();
+    "OSC52"
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 63] as char);
+        out.push(TABLE[(n >> 12) & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn parse_hunk_start(line: &str) -> Option<(usize, usize)> {
+    // Parse "@@ -old_start[,len] +new_start[,len] @@"
+    let rest = line.strip_prefix("@@ ")?;
+    let mut parts = rest.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let old_start = old_part.split(',').next()?.parse::<usize>().ok()?;
+    let new_start = new_part.split(',').next()?.parse::<usize>().ok()?;
+    Some((old_start, new_start))
+}
+
+fn make_highlighter<'a>(
+    path: &str,
+) -> (
+    &'static syntect::parsing::SyntaxSet,
+    syntect::easy::HighlightLines<'a>,
+) {
+    use std::sync::OnceLock;
+    use syntect::easy::HighlightLines;
+    use syntect::highlighting::ThemeSet;
+    use syntect::parsing::SyntaxSet;
+
+    static SS: OnceLock<SyntaxSet> = OnceLock::new();
+    static TS: OnceLock<ThemeSet> = OnceLock::new();
+    let ss = SS.get_or_init(SyntaxSet::load_defaults_newlines);
+    let ts = TS.get_or_init(ThemeSet::load_defaults);
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let syntax = ss
+        .find_syntax_by_extension(ext)
+        .unwrap_or_else(|| ss.find_syntax_plain_text());
+    let theme = &ts.themes["base16-ocean.dark"];
+    (ss, HighlightLines::new(syntax, theme))
+}
+
+fn hl_spans_with(
+    hl: &mut syntect::easy::HighlightLines<'_>,
+    ss: &syntect::parsing::SyntaxSet,
+    code: &str,
+    bg: Option<Color>,
+    fallback_fg: Color,
+    use_hl: bool,
+) -> Vec<Span<'static>> {
+    if !use_hl {
+        let mut style = Style::default().fg(fallback_fg);
+        if let Some(b) = bg {
+            style = style.bg(b);
+        }
+        return vec![Span::styled(code.to_string(), style)];
+    }
+    if let Ok(ranges) = hl.highlight_line(code, ss) {
+        ranges
+            .into_iter()
+            .map(|(st, text)| {
+                let mut style = Style::default().fg(Color::Rgb(
+                    st.foreground.r,
+                    st.foreground.g,
+                    st.foreground.b,
+                ));
+                if let Some(b) = bg {
+                    style = style.bg(b);
+                }
+                Span::styled(text.to_string(), style)
+            })
+            .collect()
+    } else {
+        let mut style = Style::default().fg(fallback_fg);
+        if let Some(b) = bg {
+            style = style.bg(b);
+        }
+        vec![Span::styled(code.to_string(), style)]
+    }
+}
+
+fn render_diff_unified(diff_text: &str, path: &str) -> Vec<Line<'static>> {
+    let line_count = diff_text.lines().count();
+    let use_hl = line_count <= 1500;
+    let (ss, mut hl) = make_highlighter(path);
+    let mut old_ln = 0usize;
+    let mut new_ln = 0usize;
+    let mut out = Vec::with_capacity(line_count);
+    for l in diff_text.lines() {
+        if l.starts_with("+++") || l.starts_with("---") || l.starts_with("diff ") || l.starts_with("index ") {
+            out.push(Line::from(Span::styled(format!(" {l}"), Theme::muted())));
+        } else if l.starts_with("@@") {
+            if let Some((o, n)) = parse_hunk_start(l) {
+                old_ln = o;
+                new_ln = n;
+            }
+            out.push(Line::from(Span::styled(
+                format!(" {l}"),
+                Style::default()
+                    .fg(Theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else if let Some(code) = l.strip_prefix('+') {
+            let bg = Color::Rgb(22, 46, 32);
+            let mut spans = vec![Span::styled(
+                format!("     {:>4} + ", new_ln),
+                Style::default().fg(Theme::OK).bg(bg),
+            )];
+            spans.extend(hl_spans_with(&mut hl, ss, code, Some(bg), Theme::OK, use_hl));
+            new_ln += 1;
+            out.push(Line::from(spans));
+        } else if let Some(code) = l.strip_prefix('-') {
+            let bg = Color::Rgb(54, 24, 28);
+            let mut spans = vec![Span::styled(
+                format!(" {:>4}     - ", old_ln),
+                Style::default().fg(Theme::DANGER).bg(bg),
+            )];
+            spans.extend(hl_spans_with(&mut hl, ss, code, Some(bg), Theme::DANGER, use_hl));
+            old_ln += 1;
+            out.push(Line::from(spans));
+        } else {
+            let code = l.strip_prefix(' ').unwrap_or(l);
+            let mut spans = vec![Span::styled(
+                format!(" {:>4} {:>4}   ", old_ln, new_ln),
+                Theme::muted(),
+            )];
+            spans.extend(hl_spans_with(&mut hl, ss, code, None, Theme::TEXT, use_hl));
+            old_ln += 1;
+            new_ln += 1;
+            out.push(Line::from(spans));
+        }
+    }
+    out
+}
+
+fn render_diff_split(diff_text: &str, path: &str, inner_width: usize) -> Vec<Line<'static>> {
+    let line_count = diff_text.lines().count();
+    let use_hl = line_count <= 1500;
+    let (ss, mut hl_old) = make_highlighter(path);
+    let (_, mut hl_new) = make_highlighter(path);
+    let half = inner_width.saturating_sub(3) / 2;
+    let code_w = half.saturating_sub(6).max(8);
+    let fit_code = |s: &str| -> String {
+        let truncated: String = s.chars().take(code_w).collect();
+        let pad = code_w.saturating_sub(truncated.chars().count());
+        format!("{truncated}{}", " ".repeat(pad))
+    };
+
+    let mut out: Vec<Line<'static>> = Vec::with_capacity(line_count);
+    let mut del_buf: Vec<(usize, &str)> = Vec::new();
+    let mut add_buf: Vec<(usize, &str)> = Vec::new();
+    let mut old_ln = 0usize;
+    let mut new_ln = 0usize;
+
+    let flush_pair = |out: &mut Vec<Line<'static>>,
+                      del: &mut Vec<(usize, &str)>,
+                      add: &mut Vec<(usize, &str)>,
+                      hl_old: &mut syntect::easy::HighlightLines<'_>,
+                      hl_new: &mut syntect::easy::HighlightLines<'_>| {
+        let max_len = del.len().max(add.len());
+        for i in 0..max_len {
+            let mut spans = Vec::new();
+            if let Some((ln, txt)) = del.get(i) {
+                let bg = Color::Rgb(54, 24, 28);
+                spans.push(Span::styled(
+                    format!(" {:>4} ", ln),
+                    Style::default().fg(Theme::DANGER).bg(bg),
+                ));
+                spans.extend(hl_spans_with(hl_old, ss, &fit_code(txt), Some(bg), Theme::DANGER, use_hl));
+            } else {
+                spans.push(Span::styled(
+                    format!(" {:>4} {}", "", fit_code("")),
+                    Style::default().bg(Theme::BG_CODE),
+                ));
+            }
+            spans.push(Span::styled(" │ ", Theme::muted()));
+            if let Some((ln, txt)) = add.get(i) {
+                let bg = Color::Rgb(22, 46, 32);
+                spans.push(Span::styled(
+                    format!("{:>4} ", ln),
+                    Style::default().fg(Theme::OK).bg(bg),
+                ));
+                spans.extend(hl_spans_with(hl_new, ss, &fit_code(txt), Some(bg), Theme::OK, use_hl));
+            } else {
+                spans.push(Span::styled(
+                    format!("{:>4} {}", "", fit_code("")),
+                    Style::default().bg(Theme::BG_CODE),
+                ));
+            }
+            out.push(Line::from(spans));
+        }
+        del.clear();
+        add.clear();
+    };
+
+    for l in diff_text.lines() {
+        if l.starts_with("diff ") || l.starts_with("index ") || l.starts_with("---") || l.starts_with("+++") {
+            flush_pair(&mut out, &mut del_buf, &mut add_buf, &mut hl_old, &mut hl_new);
+            out.push(Line::from(Span::styled(format!(" {l}"), Theme::muted())));
+        } else if l.starts_with("@@") {
+            flush_pair(&mut out, &mut del_buf, &mut add_buf, &mut hl_old, &mut hl_new);
+            if let Some((o, n)) = parse_hunk_start(l) {
+                old_ln = o;
+                new_ln = n;
+            }
+            out.push(Line::from(Span::styled(
+                format!(" {l}"),
+                Style::default()
+                    .fg(Theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else if let Some(rest) = l.strip_prefix('-') {
+            del_buf.push((old_ln, rest));
+            old_ln += 1;
+        } else if let Some(rest) = l.strip_prefix('+') {
+            add_buf.push((new_ln, rest));
+            new_ln += 1;
+        } else {
+            flush_pair(&mut out, &mut del_buf, &mut add_buf, &mut hl_old, &mut hl_new);
+            let ctx = l.strip_prefix(' ').unwrap_or(l);
+            let fitted = fit_code(ctx);
+            let mut spans = vec![Span::styled(format!(" {:>4} ", old_ln), Theme::muted())];
+            let left_hl = hl_spans_with(&mut hl_old, ss, &fitted, None, Theme::TEXT, use_hl);
+            spans.extend(left_hl.clone());
+            spans.push(Span::styled(" │ ", Theme::muted()));
+            spans.push(Span::styled(format!("{:>4} ", new_ln), Theme::muted()));
+            spans.extend(left_hl);
+            old_ln += 1;
+            new_ln += 1;
+            out.push(Line::from(spans));
+        }
+    }
+    flush_pair(&mut out, &mut del_buf, &mut add_buf, &mut hl_old, &mut hl_new);
+    out
 }
 
 /// Approximate terminal column width (box-drawing, arrows, bullets, middle dot = 1 col; CJK/emoji = 2 cols).

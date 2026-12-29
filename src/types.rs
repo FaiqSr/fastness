@@ -270,10 +270,19 @@ pub struct SkillSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct DiffFileEntry {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub diff_text: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ProviderSummary {
     pub name: String,
     pub base_url: String,
     pub has_key: bool,
+    #[allow(dead_code)]
     pub default_model: Option<String>,
 }
 
@@ -320,6 +329,10 @@ pub enum AgentEvent {
         path: String,
         title: String,
     },
+    DiffViewerReady {
+        repo_path: String,
+        files: Vec<DiffFileEntry>,
+    },
     SystemNotice(String),
     Error(String),
     TurnFinished,
@@ -351,6 +364,10 @@ pub enum AgentEvent {
         session_id: String,
     },
     SessionTitleUpdated(String),
+    GitStatusUpdated {
+        branch: Option<String>,
+        dirty_count: usize,
+    },
     ShellEscapeOutput {
         command: String,
         output: String,
@@ -376,7 +393,13 @@ pub enum UiCommand {
     CancelTurn,
     TogglePlanMode,
     LoadSession(String),
+    RenameSession {
+        id: String,
+        title: String,
+    },
+    DeleteSession(String),
     ListArtifacts,
+    #[allow(dead_code)]
     ListProviders,
     SelectProvider(String),
     FetchModels {
@@ -400,12 +423,22 @@ pub enum UiCommand {
         model: String,
     },
     UpdateModelSettings {
+        base_url: String,
+        api_key: String,
         model: String,
         temperature: Option<f32>,
         top_p: Option<f32>,
         max_tokens: Option<u32>,
         reasoning_effort: Option<String>,
+        max_context_tokens: usize,
+        compact_threshold_ratio: f32,
+        max_steps_per_turn: usize,
         lazy_unload_turns: usize,
         spill_threshold_chars: usize,
+        searxng_url: Option<String>,
+        chrome_path: Option<String>,
+        input_cost_per_1m: f64,
+        output_cost_per_1m: f64,
+        cached_cost_per_1m: f64,
     },
 }

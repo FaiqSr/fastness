@@ -327,7 +327,7 @@ impl LlmClient {
                     "content": prompt
                 }
             ],
-            "max_tokens": 24,
+            "max_tokens": 256,
             "stream": false
         });
         let endpoint = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
@@ -340,13 +340,20 @@ impl LlmClient {
             anyhow::bail!("title generation failed: {}", resp.status());
         }
         let val: Value = resp.json().await?;
-        let raw = val["choices"][0]["message"]["content"]
+        let raw_content = val["choices"][0]["message"]["content"]
             .as_str()
-            .unwrap_or("")
+            .unwrap_or("");
+        // Strip inline <think>...</think> blocks if present on reasoning models
+        let stripped = if let Some(end) = raw_content.find("</think>") {
+            &raw_content[end + "</think>".len()..]
+        } else {
+            raw_content
+        };
+        let raw = stripped
             .lines()
-            .next()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
             .unwrap_or("")
-            .trim()
             .trim_matches('"')
             .trim_matches('\'')
             .trim_end_matches('.')

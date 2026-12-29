@@ -14,8 +14,8 @@ use crate::tools::fs_extra::{edit_file, search_files};
 use crate::tools::web::{web_fetch, web_search};
 use crate::tools::ToolRegistry;
 use crate::types::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, Message, ProviderSummary, Role,
-    ToolCardStatus, UiCommand, UsageStats,
+    AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, DiffFileEntry, Message,
+    ProviderSummary, Role, ToolCardStatus, UiCommand, UsageStats,
 };
 use crate::undo::UndoStack;
 use anyhow::Result;
@@ -47,6 +47,152 @@ pub struct AgentRuntime {
     pub browser: Arc<SharedBrowser>,
     pub tx: mpsc::UnboundedSender<AgentEvent>,
     pub rx: mpsc::UnboundedReceiver<UiCommand>,
+}
+
+fn parse_git_diff_files(raw: &str) -> Vec<DiffFileEntry> {
+    let mut files: Vec<DiffFileEntry> = Vec::new();
+    let mut cur_path = String::new();
+    let mut cur_lines: Vec<&str> = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
+    let flush = |files: &mut Vec<DiffFileEntry>,
+                 cur_path: &mut String,
+                 cur_lines: &mut Vec<&str>,
+                 added: &mut usize,
+                 removed: &mut usize| {
+        if !cur_path.is_empty() {
+            files.push(DiffFileEntry {
+                path: std::mem::take(cur_path),
+                added: *added,
+                removed: *removed,
+                diff_text: cur_lines.join("\n"),
+            });
+            cur_lines.clear();
+            *added = 0;
+            *removed = 0;
+        }
+    };
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush(&mut files, &mut cur_path, &mut cur_lines, &mut added, &mut removed);
+            // Parse "a/path b/path" -> take "b/" path
+            cur_path = rest
+                .split(" b/")
+                .nth(1)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| rest.to_string());
+            cur_lines.push(line);
+        } else if !cur_path.is_empty() {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                added += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                removed += 1;
+            }
+            cur_lines.push(line);
+        }
+    }
+    flush(&mut files, &mut cur_path, &mut cur_lines, &mut added, &mut removed);
+    files
+}
+
+fn describe_tool_action(name: &str, args: &Value, cwd: &std::path::Path) -> String {
+    match name {
+        "write_file" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("file");
+            let lines = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(|c| c.lines().count())
+                .unwrap_or(0);
+            let full = crate::tools::resolve_path(cwd, path);
+            if full.exists() {
+                format!("Menimpa file {path} ({lines} baris)")
+            } else {
+                format!("Membuat file baru {path} ({lines} baris)")
+            }
+        }
+        "edit_file" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("file");
+            format!("Mengedit isi file {path}")
+        }
+        "shell" => {
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let lower = cmd.to_lowercase();
+            if lower.contains("rm -rf") || lower.starts_with("rm ") || lower.contains(" rm ") {
+                "Menghapus file atau folder".to_string()
+            } else if lower.contains("npm install")
+                || lower.contains("npm i ")
+                || lower.contains("pnpm add")
+                || lower.contains("pnpm install")
+                || lower.contains("yarn add")
+                || lower.contains("cargo add")
+            {
+                "Menginstall package / dependency".to_string()
+            } else if lower.contains("build") {
+                "Menjalankan build proyek".to_string()
+            } else if lower.contains("test") || lower.contains("pytest") {
+                "Menjalankan test".to_string()
+            } else if lower.contains("git commit") {
+                "Membuat git commit".to_string()
+            } else if lower.contains("git push") {
+                "Push perubahan ke remote git".to_string()
+            } else if lower.contains("git pull") || lower.contains("git fetch") {
+                "Mengambil update dari remote git".to_string()
+            } else if lower.contains("git checkout") || lower.contains("git switch") {
+                "Pindah branch / mengembalikan file git".to_string()
+            } else if lower.starts_with("mkdir") || lower.contains(" mkdir ") {
+                "Membuat folder baru".to_string()
+            } else if lower.starts_with("mv ") || lower.contains(" mv ") {
+                "Memindahkan atau mengganti nama file".to_string()
+            } else if lower.starts_with("cp ") || lower.contains(" cp ") {
+                "Menyalin file atau folder".to_string()
+            } else if lower.contains("curl ") || lower.contains("wget ") {
+                "Mengirim request / mengunduh dari jaringan".to_string()
+            } else {
+                let first = cmd.split_whitespace().next().unwrap_or("command");
+                format!("Menjalankan perintah shell ({first})")
+            }
+        }
+        "web_search" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let short: String = q.chars().take(40).collect();
+            format!("Mencari di web: \"{short}\"")
+        }
+        "web_fetch" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("URL");
+            let short: String = url.chars().take(48).collect();
+            format!("Mengambil isi halaman: {short}")
+        }
+        "browser_open" => "Membuka halaman di browser headless".to_string(),
+        "browser_click" => "Mengklik elemen di halaman browser".to_string(),
+        "browser_type" => "Mengetik teks di halaman browser".to_string(),
+        "browser_eval" => "Menjalankan JavaScript di browser".to_string(),
+        _ => format!("Menjalankan tool {name}"),
+    }
+}
+
+fn find_git_repo(cwd: &std::path::Path) -> Option<PathBuf> {
+    if cwd.ancestors().any(|p| p.join(".git").exists()) {
+        return Some(cwd.to_path_buf());
+    }
+    if let Ok(entries) = std::fs::read_dir(cwd) {
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.join(".git").exists())
+            .collect();
+        candidates.sort();
+        if let Some(first) = candidates.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
 }
 
 impl AgentRuntime {
@@ -92,6 +238,7 @@ impl AgentRuntime {
     pub async fn run(mut self) {
         let _ = self.tx.send(AgentEvent::McpStatusUpdated(self.mcp.statuses.clone()));
         self.emit_context_update();
+        self.emit_git_status();
 
         while let Some(cmd) = self.rx.recv().await {
             match cmd {
@@ -103,6 +250,7 @@ impl AgentRuntime {
                     if let Err(e) = self.handle_user_turn(trimmed).await {
                         let _ = self.tx.send(AgentEvent::Error(e.to_string()));
                     }
+                    self.emit_git_status();
                     let _ = self.tx.send(AgentEvent::TurnFinished);
                 }
                 UiCommand::RunShellEscape(cmd_str) => {
@@ -148,17 +296,33 @@ impl AgentRuntime {
                         self.session = store;
                         self.history = msgs.clone();
                         self.last_prompt_tokens = None;
+                        self.undo.clear();
                         let _ = self.tx.send(AgentEvent::SessionLoaded {
                             session_id: self.session.id.clone(),
                             cwd: restored_cwd.map(|p| p.to_string_lossy().to_string()),
                             messages: msgs,
                         });
                         self.emit_context_update();
+                        self.emit_git_status();
                     }
                     Err(e) => {
                         let _ = self.tx.send(AgentEvent::Error(e.to_string()));
                     }
                 },
+                UiCommand::RenameSession { id, title } => {
+                    if let Err(e) = SessionStore::rename_session(&id, &title) {
+                        let _ = self.tx.send(AgentEvent::Error(format!("rename failed: {e}")));
+                    } else if id == self.session.id {
+                        let clean = title.trim().chars().take(60).collect::<String>();
+                        self.session.title = if clean.is_empty() { None } else { Some(clean.clone()) };
+                        let _ = self.tx.send(AgentEvent::SessionTitleUpdated(clean));
+                    }
+                }
+                UiCommand::DeleteSession(id) => {
+                    if let Err(e) = SessionStore::delete_session(&id) {
+                        let _ = self.tx.send(AgentEvent::Error(format!("delete failed: {e}")));
+                    }
+                }
                 UiCommand::ListArtifacts => {
                     let dir = Config::artifacts_dir().join(&self.session.id);
                     if dir.is_dir() {
@@ -318,14 +482,30 @@ impl AgentRuntime {
                     }
                 }
                 UiCommand::UpdateModelSettings {
+                    base_url,
+                    api_key,
                     model,
                     temperature,
                     top_p,
                     max_tokens,
                     reasoning_effort,
+                    max_context_tokens,
+                    compact_threshold_ratio,
+                    max_steps_per_turn,
                     lazy_unload_turns,
                     spill_threshold_chars,
+                    searxng_url,
+                    chrome_path,
+                    input_cost_per_1m,
+                    output_cost_per_1m,
+                    cached_cost_per_1m,
                 } => {
+                    if !base_url.trim().is_empty() {
+                        self.cfg.base_url = base_url.trim().trim_end_matches('/').to_string();
+                    }
+                    if !api_key.is_empty() {
+                        self.cfg.api_key = api_key.trim().to_string();
+                    }
                     if !model.trim().is_empty() {
                         self.cfg.model = model.trim().to_string();
                     }
@@ -333,8 +513,20 @@ impl AgentRuntime {
                     self.cfg.top_p = top_p;
                     self.cfg.max_tokens = max_tokens;
                     self.cfg.reasoning_effort = reasoning_effort.filter(|s| !s.trim().is_empty());
+                    self.cfg.max_context_tokens = max_context_tokens.max(4_000);
+                    self.cfg.compact_threshold_ratio = compact_threshold_ratio.clamp(0.3, 0.95);
+                    self.cfg.max_steps_per_turn = max_steps_per_turn.clamp(1, 100);
                     self.cfg.lazy_unload_turns = lazy_unload_turns;
                     self.cfg.spill_threshold_chars = spill_threshold_chars.max(400);
+                    self.cfg.searxng_url = searxng_url
+                        .map(|s| s.trim().trim_end_matches('/').to_string())
+                        .filter(|s| !s.is_empty());
+                    self.cfg.chrome_path = chrome_path
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    self.cfg.input_cost_per_1m = input_cost_per_1m.max(0.0);
+                    self.cfg.output_cost_per_1m = output_cost_per_1m.max(0.0);
+                    self.cfg.cached_cost_per_1m = cached_cost_per_1m.max(0.0);
                     let cfg_path = Config::default_config_path();
                     if let Err(e) = self.cfg.save_to(&cfg_path) {
                         let _ = self
@@ -411,6 +603,40 @@ impl AgentRuntime {
         });
     }
 
+    fn emit_git_status(&self) {
+        let cwd = self.cwd.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let Some(repo) = find_git_repo(&cwd) else {
+                let _ = tx.send(AgentEvent::GitStatusUpdated {
+                    branch: None,
+                    dirty_count: 0,
+                });
+                return;
+            };
+            let branch = std::process::Command::new("git")
+                .args(["-C", &repo.to_string_lossy(), "rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
+            let dirty_count = std::process::Command::new("git")
+                .args(["-C", &repo.to_string_lossy(), "status", "--porcelain"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .count()
+                })
+                .unwrap_or(0);
+            let _ = tx.send(AgentEvent::GitStatusUpdated { branch, dirty_count });
+        });
+    }
+
     fn emit_context_update(&self) {
         let idx = self.registry.lazy_index_line(&self.skills);
         let bd = compute_token_breakdown(
@@ -478,6 +704,8 @@ impl AgentRuntime {
         }
 
         let expanded = self.expand_file_mentions(&raw_text);
+        let preview: String = raw_text.chars().take(60).collect();
+        self.undo.begin_turn(self.history.len(), &preview);
         let user_msg = Message::user(expanded);
         let _ = self.session.append(&user_msg);
         self.history.push(user_msg);
@@ -544,6 +772,174 @@ impl AgentRuntime {
                                     let _ = self.tx.send(AgentEvent::SystemNotice(
                                         "Message queued for next step (waiting for current work to finish).".into(),
                                     ));
+                                }
+                                UiCommand::TogglePlanMode => {
+                                    self.plan_mode = !self.plan_mode;
+                                    let _ = self.tx.send(AgentEvent::PlanModeChanged(self.plan_mode));
+                                }
+                                UiCommand::ListArtifacts => {
+                                    let dir = Config::artifacts_dir().join(&self.session.id);
+                                    if dir.is_dir() {
+                                        if let Ok(entries) = std::fs::read_dir(&dir) {
+                                            for entry in entries.flatten() {
+                                                let p = entry.path();
+                                                if p.is_file() {
+                                                    let title = p
+                                                        .file_name()
+                                                        .and_then(|s| s.to_str())
+                                                        .unwrap_or("artifact")
+                                                        .to_string();
+                                                    let _ = self.tx.send(AgentEvent::ArtifactReady {
+                                                        path: p.to_string_lossy().to_string(),
+                                                        title,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                UiCommand::ListProviders => {
+                                    self.emit_providers_loaded();
+                                }
+                                UiCommand::FetchModels {
+                                    provider,
+                                    base_url,
+                                    api_key,
+                                } => {
+                                    let resolved_key = if !api_key.trim().is_empty() {
+                                        api_key
+                                    } else if let Some(p) = self.cfg.providers.get(&provider) {
+                                        p.resolved_api_key()
+                                    } else {
+                                        self.cfg.api_key.clone()
+                                    };
+                                    self.spawn_fetch_models(provider, base_url, resolved_key);
+                                }
+                                UiCommand::SlashCommand(raw) => {
+                                    let head = raw.split_whitespace().next().unwrap_or("");
+                                    match head {
+                                        "/diff" => {
+                                            if let Some(repo) = find_git_repo(&self.cwd) {
+                                                let cwd = self.cwd.clone();
+                                                let tx = self.tx.clone();
+                                                let cmd = if repo == cwd {
+                                                    "git --no-pager diff".to_string()
+                                                } else {
+                                                    format!("git -C '{}' --no-pager diff", repo.display())
+                                                };
+                                                tokio::spawn(async move {
+                                                    let args = serde_json::json!({ "command": cmd });
+                                                    if let Ok((out, _)) = run_shell(&args, &cwd).await {
+                                                        let files = parse_git_diff_files(&out);
+                                                        if files.is_empty() {
+                                                            let _ = tx.send(AgentEvent::SystemNotice(
+                                                                "(working tree clean — no unstaged diff)".into(),
+                                                            ));
+                                                        } else {
+                                                            let _ = tx.send(AgentEvent::DiffViewerReady {
+                                                                repo_path: repo.to_string_lossy().to_string(),
+                                                                files,
+                                                            });
+                                                        }
+                                                    }
+                                                });
+                                            } else {
+                                                let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                                                    "Not a git repository in {} (or its direct subfolders).",
+                                                    self.cwd.display()
+                                                )));
+                                            }
+                                        }
+                                        "/status" => {
+                                            if let Some(repo) = find_git_repo(&self.cwd) {
+                                                let cwd = self.cwd.clone();
+                                                let tx = self.tx.clone();
+                                                let cmd = if repo == cwd {
+                                                    "git --no-pager status --short".to_string()
+                                                } else {
+                                                    format!("git -C '{}' --no-pager status --short", repo.display())
+                                                };
+                                                tokio::spawn(async move {
+                                                    let args = serde_json::json!({ "command": cmd });
+                                                    if let Ok((out, ok)) = run_shell(&args, &cwd).await {
+                                                        let body = if out.trim().is_empty() || out.contains("exit code: 0") {
+                                                            "(clean working tree)".to_string()
+                                                        } else {
+                                                            out
+                                                        };
+                                                        let _ = tx.send(AgentEvent::ShellEscapeOutput {
+                                                            command: cmd,
+                                                            output: body,
+                                                            success: ok,
+                                                        });
+                                                    }
+                                                });
+                                            } else {
+                                                let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                                                    "Not a git repository in {} (or its direct subfolders).",
+                                                    self.cwd.display()
+                                                )));
+                                            }
+                                        }
+                                        "/provider" | "/providers" | "/model" => {
+                                            self.emit_providers_loaded();
+                                            let prov_name = self
+                                                .cfg
+                                                .active_provider
+                                                .clone()
+                                                .unwrap_or_else(|| "default".to_string());
+                                            self.spawn_fetch_models(
+                                                prov_name,
+                                                self.cfg.base_url.clone(),
+                                                self.cfg.api_key.clone(),
+                                            );
+                                        }
+                                        "/tools" => {
+                                            let items = self.registry.list_items();
+                                            let lines: Vec<String> = items
+                                                .into_iter()
+                                                .map(|t| {
+                                                    let st = if t.active { "active" } else { "lazy" };
+                                                    format!("  [{st:<6}] {} — {}", t.name, t.hint)
+                                                })
+                                                .collect();
+                                            let _ = self.tx.send(AgentEvent::SystemNotice(lines.join("\n")));
+                                        }
+                                        "/skills" => {
+                                            let names: Vec<String> =
+                                                self.skills.iter().map(|s| s.name.clone()).collect();
+                                            let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                                                "Skills ({}): {}",
+                                                names.len(),
+                                                names.join(", ")
+                                            )));
+                                        }
+                                        "/mcp" => {
+                                            if self.mcp.statuses.is_empty() {
+                                                let _ = self.tx.send(AgentEvent::SystemNotice(
+                                                    "No MCP servers configured.".into(),
+                                                ));
+                                            } else {
+                                                let lines: Vec<String> = self
+                                                    .mcp
+                                                    .statuses
+                                                    .iter()
+                                                    .map(|s| format!("● {} ({}) — {} tools", s.name, s.transport, s.tool_count))
+                                                    .collect();
+                                                let _ = self.tx.send(AgentEvent::SystemNotice(lines.join("\n")));
+                                            }
+                                        }
+                                        "/help" => {
+                                            let _ = self.tx.send(AgentEvent::SystemNotice(
+                                                "Available while streaming: /diff /status /model /provider /tools /skills /mcp /copy /artifact /settings /queue /inspector /think. Press Esc to stop before /undo /compact /new /clear /resume.".into(),
+                                            ));
+                                        }
+                                        _ => {
+                                            let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                                                "AI is still running — press Esc to stop before running {head}."
+                                            )));
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }
@@ -768,19 +1164,7 @@ impl AgentRuntime {
                 && !self.session_allowed.contains(name));
 
         if needs_prompt {
-            let summary = match name {
-                "shell" => args
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                "write_file" | "edit_file" => args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                _ => args.to_string(),
-            };
+            let summary = describe_tool_action(name, args, &self.cwd);
             let diff_preview = ToolRegistry::build_diff_preview(name, args, &self.cwd);
             let decision = self
                 .wait_for_approval(ApprovalRequest {
@@ -1006,12 +1390,13 @@ Commands:
   /use <skill>     Load a skill into context
   /plan <task>     Create a plan artifact in temp (keeps repo clean)
   /artifact        Review artifacts (Open / Accept / Decline)
-  /diff            Show git diff in chat (0 LLM tokens)
-  /status          Show git status in chat (0 LLM tokens)
+  /diff            Full-screen git diff viewer (0 LLM tokens)
+  /status          Show git status --short (0 LLM tokens)
+  /copy [code]     Copy last AI reply or code block to clipboard
   /queue           Manage queued messages
   /find <text>     Search & jump in chat history
   /settings        Model settings (effort, temp, top_p, max_tokens)
-  /undo            Revert last write_file / edit_file
+  /undo            Rewind last chat turn & revert its file edits
   /compact         Summarize old turns & unload lazy tools
   /auto            Toggle ASK / AUTO mode
   /model [name]    Pick model (auto-fetch /models) or switch directly
@@ -1029,14 +1414,52 @@ Commands:
                 self.auto_mode = !self.auto_mode;
                 let _ = self.tx.send(AgentEvent::AutoModeChanged(self.auto_mode));
             }
-            "/undo" => match self.undo.undo_last() {
-                Ok(Some(msg)) => {
-                    let _ = self.tx.send(AgentEvent::SystemNotice(msg));
+            "/undo" => match self.undo.rewind_last_turn() {
+                Ok(Some((hlen, preview, file_actions))) => {
+                    let target = hlen.min(self.history.len());
+                    self.history.truncate(target);
+                    let _ = self.session.rewrite_all(&self.history);
+                    self.last_prompt_tokens = None;
+                    let _ = self.tx.send(AgentEvent::SessionLoaded {
+                        session_id: self.session.id.clone(),
+                        cwd: None,
+                        messages: self.history.clone(),
+                    });
+                    self.emit_context_update();
+                    let mut note = format!("Rewound turn: \"{preview}\"");
+                    if file_actions.is_empty() {
+                        note.push_str("\n(no file edits in that turn)");
+                    } else {
+                        for a in file_actions {
+                            note.push_str(&format!("\n  - {a}"));
+                        }
+                    }
+                    let _ = self.tx.send(AgentEvent::SystemNotice(note));
                 }
                 Ok(None) => {
-                    let _ = self
-                        .tx
-                        .send(AgentEvent::SystemNotice("Nothing to undo.".into()));
+                    if let Some(pos) = self.history.iter().rposition(|m| m.role == Role::User) {
+                        let preview: String = self.history[pos]
+                            .content
+                            .chars()
+                            .take(60)
+                            .collect();
+                        self.history.truncate(pos);
+                        let _ = self.session.rewrite_all(&self.history);
+                        self.last_prompt_tokens = None;
+                        let _ = self.tx.send(AgentEvent::SessionLoaded {
+                            session_id: self.session.id.clone(),
+                            cwd: None,
+                            messages: self.history.clone(),
+                        });
+                        self.emit_context_update();
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Rewound turn: \"{preview}\"\n(no recorded file checkpoints for this turn)"
+                        )));
+                    } else {
+                        let _ = self
+                            .tx
+                            .send(AgentEvent::SystemNotice("Nothing to undo.".into()));
+                    }
                 }
                 Err(e) => {
                     let _ = self.tx.send(AgentEvent::Error(format!("undo failed: {e}")));
@@ -1133,25 +1556,32 @@ Commands:
                 }
             }
             "/diff" => {
-                let args = serde_json::json!({ "command": "git diff" });
+                let Some(repo) = find_git_repo(&self.cwd) else {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                        "Not a git repository in {} (or its direct subfolders).",
+                        self.cwd.display()
+                    )));
+                    return;
+                };
+                let cmd = if repo == self.cwd {
+                    "git --no-pager diff".to_string()
+                } else {
+                    format!("git -C '{}' --no-pager diff", repo.display())
+                };
+                let args = serde_json::json!({ "command": cmd });
                 match run_shell(&args, &self.cwd).await {
-                    Ok((out, ok)) => {
-                        let body = if out.trim().is_empty() || out.contains("exit code: 0") {
-                            "(working tree clean — no unstaged diff)".to_string()
+                    Ok((out, _ok)) => {
+                        let files = parse_git_diff_files(&out);
+                        if files.is_empty() {
+                            let _ = self.tx.send(AgentEvent::SystemNotice(
+                                "(working tree clean — no unstaged diff)".to_string(),
+                            ));
                         } else {
-                            let (compact, _) = spill_or_truncate(
-                                &out,
-                                self.cfg.spill_threshold_chars,
-                                &self.session.id,
-                                "git_diff",
-                            );
-                            compact
-                        };
-                        let _ = self.tx.send(AgentEvent::ShellEscapeOutput {
-                            command: "git diff".into(),
-                            output: body,
-                            success: ok,
-                        });
+                            let _ = self.tx.send(AgentEvent::DiffViewerReady {
+                                repo_path: repo.to_string_lossy().to_string(),
+                                files,
+                            });
+                        }
                     }
                     Err(e) => {
                         let _ = self.tx.send(AgentEvent::Error(format!("git diff failed: {e}")));
@@ -1159,16 +1589,28 @@ Commands:
                 }
             }
             "/status" => {
-                let args = serde_json::json!({ "command": "git status --short" });
+                let Some(repo) = find_git_repo(&self.cwd) else {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                        "Not a git repository in {} (or its direct subfolders).",
+                        self.cwd.display()
+                    )));
+                    return;
+                };
+                let cmd = if repo == self.cwd {
+                    "git --no-pager status --short".to_string()
+                } else {
+                    format!("git -C '{}' --no-pager status --short", repo.display())
+                };
+                let args = serde_json::json!({ "command": cmd });
                 match run_shell(&args, &self.cwd).await {
                     Ok((out, ok)) => {
-                        let body = if out.contains("exit code: 0") {
+                        let body = if out.trim().is_empty() || out.contains("exit code: 0") {
                             "(clean working tree)".to_string()
                         } else {
                             out
                         };
                         let _ = self.tx.send(AgentEvent::ShellEscapeOutput {
-                            command: "git status --short".into(),
+                            command: cmd,
                             output: body,
                             success: ok,
                         });
@@ -1291,6 +1733,7 @@ Commands:
             "/clear" | "/new" => {
                 self.history.clear();
                 self.last_prompt_tokens = None;
+                self.undo.clear();
                 self.registry.unload_all_lazy();
                 if let Ok(store) = SessionStore::new_session_in(Some(self.cwd.clone())) {
                     self.session = store;
@@ -1313,6 +1756,7 @@ Commands:
                         self.session = store;
                         self.history = msgs.clone();
                         self.last_prompt_tokens = None;
+                        self.undo.clear();
                         let _ = self.tx.send(AgentEvent::SessionLoaded {
                             session_id: self.session.id.clone(),
                             cwd: restored_cwd.map(|p| p.to_string_lossy().to_string()),

@@ -8,6 +8,7 @@ pub struct SkillEntry {
     pub description: String,
     pub body: String,
     pub loaded: bool,
+    #[allow(dead_code)]
     pub is_local: bool,
 }
 
