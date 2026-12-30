@@ -181,6 +181,7 @@ const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
     ("/skills", "List discovered skills", false),
     ("/use", "Load a skill into context", true),
     ("/plan", "Create a plan in temp (keeps repo clean)", true),
+    ("/open", "Open file in full-screen viewer (e.g. /open path)", true),
     ("/artifact", "Review artifacts (Open / Accept / Decline)", false),
     ("/diff", "Full-screen git diff viewer (0 LLM tokens)", false),
     ("/status", "Show git status --short (0 LLM tokens)", false),
@@ -2644,6 +2645,92 @@ impl App {
             self.settings_modal = Some(st);
             return;
         }
+        if trimmed == "/open" || trimmed.starts_with("/open ") {
+            let arg = trimmed.strip_prefix("/open").unwrap_or("").trim();
+            if arg.is_empty() {
+                self.items
+                    .push(ChatItem::Notice("Usage: /open <file_path>".into()));
+                return;
+            }
+            let raw_path = if let Some(rest) = arg.strip_prefix("~/") {
+                dirs::home_dir()
+                    .map(|h| h.join(rest))
+                    .unwrap_or_else(|| PathBuf::from(arg))
+            } else {
+                crate::tools::resolve_path(&self.cwd, arg)
+            };
+            if raw_path.is_dir() {
+                match std::fs::read_dir(&raw_path) {
+                    Ok(rd) => {
+                        let mut names: Vec<String> = rd
+                            .flatten()
+                            .map(|e| {
+                                let mut s = e.file_name().to_string_lossy().to_string();
+                                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                                    s.push('/');
+                                }
+                                s
+                            })
+                            .collect();
+                        names.sort();
+                        let body = if names.is_empty() {
+                            "(empty directory)".to_string()
+                        } else {
+                            names.join("\n")
+                        };
+                        self.artifact_search_active = false;
+                        self.artifact_search_query.clear();
+                        self.artifact_search_matches.clear();
+                        self.artifact_viewer =
+                            Some((format!("{}", raw_path.display()), body, 0));
+                    }
+                    Err(e) => {
+                        self.items
+                            .push(ChatItem::Error(format!("Cannot open directory: {e}")));
+                    }
+                }
+                return;
+            }
+            match std::fs::read(&raw_path) {
+                Ok(bytes) => {
+                    const MAX_OPEN_BYTES: usize = 512 * 1024;
+                    let truncated = bytes.len() > MAX_OPEN_BYTES;
+                    let slice = if truncated {
+                        &bytes[..MAX_OPEN_BYTES]
+                    } else {
+                        &bytes[..]
+                    };
+                    let text = String::from_utf8_lossy(slice);
+                    let clean_lines: Vec<String> = text.lines().map(sanitize_for_tui).collect();
+                    let mut body = clean_lines.join("\n");
+                    if truncated {
+                        body.push_str("\n\n... (truncated at 512 KB) ...");
+                    }
+                    let ext = raw_path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let display_body = if ext == "md" || ext == "markdown" {
+                        body
+                    } else {
+                        format!("```{ext}\n{body}\n```")
+                    };
+                    self.artifact_search_active = false;
+                    self.artifact_search_query.clear();
+                    self.artifact_search_matches.clear();
+                    self.artifact_viewer =
+                        Some((raw_path.display().to_string(), display_body, 0));
+                }
+                Err(e) => {
+                    self.items.push(ChatItem::Error(format!(
+                        "Cannot open {}: {e}",
+                        raw_path.display()
+                    )));
+                }
+            }
+            return;
+        }
         if trimmed == "/artifact" {
             if self.artifacts.is_empty() {
                 let _ = self.cmd_tx.send(UiCommand::ListArtifacts);
@@ -3448,19 +3535,28 @@ impl App {
                 Span::styled(format!(" ({size_label}){hint}"), Theme::muted()),
             ]));
             if self.expand_tools && !preview.is_empty() {
-                let readable = sanitize_for_tui(
-                    &preview
-                        .replace("\\r\\n", "\n")
-                        .replace("\\n", "\n")
-                        .replace("\\t", "  ")
-                        .replace("\\\"", "\""),
-                );
-                let tail_lines: Vec<&str> = readable.lines().collect();
+                let unescaped = preview
+                    .replace("\\r\\n", "\n")
+                    .replace("\\n", "\n")
+                    .replace("\\t", "  ")
+                    .replace("\\\"", "\"");
+                let tail_lines: Vec<&str> = unescaped.lines().collect();
                 let start = tail_lines.len().saturating_sub(12);
                 let dim_style = Style::default().fg(Color::Rgb(115, 125, 145));
+                let max_body = inner_width.saturating_sub(6).max(1);
                 for raw in &tail_lines[start..] {
-                    let l = Line::from(Span::styled(format!("    │ {raw}"), dim_style));
-                    live_lines.extend(wrap_line_styled(l, inner_width));
+                    let clean = sanitize_for_tui(raw);
+                    for (wi, wl) in wrap_line_styled(Line::from(Span::styled(clean, dim_style)), max_body)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut spans = vec![Span::styled(
+                            if wi == 0 { "    │ " } else { "    │ " },
+                            dim_style,
+                        )];
+                        spans.extend(wl.spans);
+                        live_lines.push(Line::from(spans));
+                    }
                 }
             }
         }
@@ -5360,18 +5456,21 @@ impl App {
         let rendered = render_markdown(content, " ");
         let total_lines = rendered.len();
         let inner_h = rect.height.saturating_sub(2) as usize;
+        let actions_hint = if self.artifact_modal.is_some() {
+            "[A] Accept  [D] Decline  [Esc] Close"
+        } else {
+            "[Esc] Close"
+        };
         let title_str = if self.artifact_search_active {
             format!(" {title} — /{}|  [Enter] Jump  [Esc] Cancel ", self.artifact_search_query)
         } else if !self.artifact_search_matches.is_empty() {
             format!(
-                " {title} — [match {}/{} — n/N]  [A] Accept  [D] Decline  [Esc] Close ",
+                " {title} — [match {}/{} — n/N]  {actions_hint} ",
                 self.artifact_search_idx + 1,
                 self.artifact_search_matches.len()
             )
         } else {
-            format!(
-                " {title} — [↑↓/PgUp/Dn] Scroll  [/] Search  [A] Accept  [D] Decline  [Esc] Close "
-            )
+            format!(" {title} — [↑↓/PgUp/Dn] Scroll  [/] Search  {actions_hint} ")
         };
         let p = Paragraph::new(rendered)
             .block(
