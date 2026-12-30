@@ -119,15 +119,17 @@ impl ToolRegistry {
             (
                 ToolSchema {
                     name: "edit_file".into(),
-                    description: "Replace exact unique target text in a file.".into(),
+                    description: "Replace text by unique `target` or 1-based inclusive `start_line`/`end_line` (no target rewrite needed).".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
                             "target": { "type": "string" },
-                            "replacement": { "type": "string" }
+                            "replacement": { "type": "string" },
+                            "start_line": { "type": "integer" },
+                            "end_line": { "type": "integer" }
                         },
-                        "required": ["path", "target", "replacement"]
+                        "required": ["path", "replacement"]
                     }),
                 },
                 "patch",
@@ -604,15 +606,22 @@ impl ToolRegistry {
             }
             "edit_file" => {
                 let p = args.get("path")?.as_str()?;
-                let target = args.get("target")?.as_str()?;
+                let target = args.get("target").and_then(|v| v.as_str());
                 let replacement = args.get("replacement")?.as_str()?;
+                let start_line = args
+                    .get("start_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let end_line = args
+                    .get("end_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
                 let full_path = resolve_path(cwd, p);
                 let old_content = std::fs::read_to_string(&full_path).ok()?;
-                if !old_content.contains(target) {
-                    return Some(format!("(target not found in {p})"));
+                match fs_extra::apply_edit(&old_content, target, replacement, start_line, end_line, p) {
+                    Ok(new_content) => Some(format_unified_diff(&old_content, &new_content, 40)),
+                    Err(e) => Some(format!("({e})")),
                 }
-                let new_content = old_content.replacen(target, replacement, 1);
-                Some(format_unified_diff(&old_content, &new_content, 40))
             }
             _ => None,
         }
