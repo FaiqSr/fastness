@@ -226,6 +226,7 @@ struct SettingsState {
     compact_threshold_ratio: String,
     max_steps_per_turn: String,
     lazy_unload_turns: String,
+    auto_copy_on_select: bool,
     spill_threshold_chars: String,
     searxng_url: String,
     chrome_path: String,
@@ -249,6 +250,7 @@ impl SettingsState {
             compact_threshold_ratio: format!("{:.2}", cfg.compact_threshold_ratio),
             max_steps_per_turn: cfg.max_steps_per_turn.to_string(),
             lazy_unload_turns: cfg.lazy_unload_turns.to_string(),
+            auto_copy_on_select: cfg.auto_copy_on_select,
             spill_threshold_chars: cfg.spill_threshold_chars.to_string(),
             searxng_url: cfg.searxng_url.clone().unwrap_or_default(),
             chrome_path: cfg.chrome_path.clone().unwrap_or_default(),
@@ -298,6 +300,15 @@ pub struct App {
     expanded_cards: HashSet<String>,
     card_hitboxes: Vec<(usize, usize, String)>, // (visual_start, visual_end, card_id)
     chat_rect: Rect,
+    // Chat text selection (terminal-like drag select + copy)
+    sel_anchor: Option<(usize, usize)>, // (visual_row, col_in_chat)
+    sel_cursor: Option<(usize, usize)>, // (visual_row, col_in_chat)
+    sel_dragging: bool,
+    sel_down_pos: Option<(u16, u16)>,
+    last_chat_click: Option<(std::time::Instant, usize, usize)>,
+    visible_chat_lines: Vec<Line<'static>>,
+    visible_chat_start: usize,
+    auto_copy_on_select: bool,
     pub busy: bool,
     pub spinner_tick: usize,
     cursor_tick: usize,
@@ -421,6 +432,14 @@ impl App {
             expanded_cards: HashSet::new(),
             card_hitboxes: Vec::new(),
             chat_rect: Rect::default(),
+            sel_anchor: None,
+            sel_cursor: None,
+            sel_dragging: false,
+            sel_down_pos: None,
+            last_chat_click: None,
+            visible_chat_lines: Vec::new(),
+            visible_chat_start: 0,
+            auto_copy_on_select: cfg.auto_copy_on_select,
             busy: false,
             spinner_tick: 0,
             cursor_tick: 0,
@@ -660,30 +679,107 @@ impl App {
                                     && mouse.row > r.y
                                     && mouse.row < r.y + r.height.saturating_sub(1)
                                 {
+                                    let rel_x = mouse.column.saturating_sub(r.x + 1) as usize;
                                     let rel_y = (mouse.row - r.y - 1) as usize;
                                     let target_row = self.scroll_offset as usize + rel_y;
-                                    if let Some((_, _, cid)) = self
-                                        .card_hitboxes
-                                        .iter()
-                                        .find(|(s, e, _)| target_row >= *s && target_row < *e)
-                                        .cloned()
-                                    {
-                                        if !self.expanded_cards.remove(&cid) {
-                                            self.expanded_cards.insert(cid.clone());
-                                        }
-                                        // Invalidate only that card's cached lines
-                                        if let Some((idx, _)) = self
-                                            .items
-                                            .iter()
-                                            .enumerate()
-                                            .find(|(_, it)| matches!(it, ChatItem::Tool(c) if c.id == cid))
-                                        {
-                                            if let Some(slot) = self.cached_lines.get_mut(idx) {
-                                                *slot = None;
+                                    let now = std::time::Instant::now();
+                                    let is_double = self
+                                        .last_chat_click
+                                        .map(|(t, lr, lc)| {
+                                            now.duration_since(t).as_millis() <= 400
+                                                && lr == target_row
+                                                && lc.abs_diff(rel_x) <= 1
+                                        })
+                                        .unwrap_or(false);
+                                    self.last_chat_click = Some((now, target_row, rel_x));
+                                    if is_double {
+                                        if let Some((c1, c2)) = self.word_bounds_at(target_row, rel_x) {
+                                            self.sel_anchor = Some((target_row, c1));
+                                            self.sel_cursor = Some((target_row, c2));
+                                            self.sel_dragging = false;
+                                            self.sel_down_pos = None;
+                                            if self.auto_copy_on_select {
+                                                self.copy_selection_to_clipboard();
                                             }
                                         }
+                                    } else {
+                                        self.sel_anchor = Some((target_row, rel_x));
+                                        self.sel_cursor = Some((target_row, rel_x));
+                                        self.sel_dragging = true;
+                                        self.sel_down_pos = Some((mouse.column, mouse.row));
+                                    }
+                                    needs_redraw = true;
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                if self.sel_dragging && self.has_no_fullscreen_modal() {
+                                    let r = self.chat_rect;
+                                    if r.width > 2 && r.height > 2 {
+                                        if mouse.row <= r.y {
+                                            self.auto_scroll = false;
+                                            self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                                        } else if mouse.row >= r.y + r.height.saturating_sub(1) {
+                                            self.scroll_offset = self.scroll_offset.saturating_add(1).min(self.max_scroll);
+                                            if self.scroll_offset >= self.max_scroll {
+                                                self.auto_scroll = true;
+                                            }
+                                        }
+                                        let inner_max_x = r.x + r.width.saturating_sub(2);
+                                        let inner_max_y = r.y + r.height.saturating_sub(2);
+                                        let clamped_x = mouse.column.clamp(r.x + 1, inner_max_x);
+                                        let clamped_y = mouse.row.clamp(r.y + 1, inner_max_y);
+                                        let rel_x = clamped_x.saturating_sub(r.x + 1) as usize;
+                                        let rel_y = clamped_y.saturating_sub(r.y + 1) as usize;
+                                        let target_row = self.scroll_offset as usize + rel_y;
+                                        self.sel_cursor = Some((target_row, rel_x));
                                         needs_redraw = true;
                                     }
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                if self.sel_dragging {
+                                    let dragged = self.sel_down_pos != Some((mouse.column, mouse.row))
+                                        && self.sel_anchor != self.sel_cursor;
+                                    self.sel_dragging = false;
+                                    self.sel_down_pos = None;
+                                    if dragged {
+                                        if self.auto_copy_on_select {
+                                            self.copy_selection_to_clipboard();
+                                        }
+                                    } else {
+                                        // Plain click: clear selection and toggle tool card hitbox
+                                        let click_row = self.sel_anchor.map(|(y, _)| y);
+                                        self.clear_selection();
+                                        if let Some(target_row) = click_row {
+                                            if let Some((_, _, cid)) = self
+                                                .card_hitboxes
+                                                .iter()
+                                                .find(|(s, e, _)| target_row >= *s && target_row < *e)
+                                                .cloned()
+                                            {
+                                                if !self.expanded_cards.remove(&cid) {
+                                                    self.expanded_cards.insert(cid.clone());
+                                                }
+                                                if let Some((idx, _)) = self
+                                                    .items
+                                                    .iter()
+                                                    .enumerate()
+                                                    .find(|(_, it)| matches!(it, ChatItem::Tool(c) if c.id == cid))
+                                                {
+                                                    if let Some(slot) = self.cached_lines.get_mut(idx) {
+                                                        *slot = None;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    needs_redraw = true;
+                                }
+                            }
+                            MouseEventKind::Down(MouseButton::Right) => {
+                                if self.has_selection() {
+                                    self.copy_selection_to_clipboard();
+                                    needs_redraw = true;
                                 }
                             }
                             _ => {}
@@ -1074,8 +1170,20 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) {
         self.cursor_tick = 0;
-        // Global quit
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        // Copy selected chat text (Ctrl+Shift+C always copies; Ctrl+C copies when text is selected)
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                if self.has_selection() {
+                    self.copy_selection_to_clipboard();
+                }
+                return;
+            }
+            if self.has_selection() {
+                self.copy_selection_to_clipboard();
+                return;
+            }
             self.should_quit = true;
             return;
         }
@@ -1362,7 +1470,9 @@ impl App {
                 let _ = self.cmd_tx.send(UiCommand::TogglePlanMode);
             }
             KeyCode::Esc => {
-                if self.busy {
+                if self.has_selection() {
+                    self.clear_selection();
+                } else if self.busy {
                     let _ = self.cmd_tx.send(UiCommand::CancelTurn);
                 }
             }
@@ -1550,7 +1660,7 @@ impl App {
     }
 
     fn handle_settings_key(&mut self, key: KeyEvent) {
-        const NUM_FIELDS: usize = 17;
+        const NUM_FIELDS: usize = 18;
         let Some(state) = self.settings_modal.as_mut() else {
             return;
         };
@@ -1612,14 +1722,23 @@ impl App {
                         let delta = if forward { 1 } else { -1 };
                         state.lazy_unload_turns = (cur + delta).clamp(0, 50).to_string();
                     }
+                    17 => {
+                        state.auto_copy_on_select = !state.auto_copy_on_select;
+                    }
                     _ => {}
                 }
             }
             KeyCode::Backspace => {
-                state.field_mut(state.field).pop();
+                if state.field != 17 {
+                    state.field_mut(state.field).pop();
+                }
+            }
+            KeyCode::Char(' ') if state.field == 17 => {
+                state.auto_copy_on_select = !state.auto_copy_on_select;
             }
             KeyCode::Char(c)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                if state.field != 17
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 state.field_mut(state.field).push(c);
@@ -1660,6 +1779,7 @@ impl App {
                 let output_cost_per_1m = st.output_cost_per_1m.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
                 let cached_cost_per_1m = st.cached_cost_per_1m.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
                 self.max_context_tokens = max_context_tokens;
+                self.auto_copy_on_select = st.auto_copy_on_select;
                 let _ = self.cmd_tx.send(UiCommand::UpdateModelSettings {
                     base_url: st.base_url,
                     api_key: st.api_key,
@@ -1672,6 +1792,7 @@ impl App {
                     compact_threshold_ratio,
                     max_steps_per_turn,
                     lazy_unload_turns,
+                    auto_copy_on_select: st.auto_copy_on_select,
                     spill_threshold_chars,
                     searxng_url,
                     chrome_path,
@@ -3398,7 +3519,26 @@ impl App {
             push_slice(&live_lines, &mut cursor, &mut visible);
         }
 
-        let title = if !self.auto_scroll && self.max_scroll > 0 {
+        self.visible_chat_lines = visible.clone();
+        self.visible_chat_start = view_start;
+
+        if let Some(((r1, c1), (r2, c2))) = self.normalized_selection() {
+            for (i, line) in visible.iter_mut().enumerate() {
+                let abs_row = view_start + i;
+                if abs_row < r1 || abs_row > r2 {
+                    continue;
+                }
+                let start_col = if abs_row == r1 { c1 } else { 0 };
+                let end_col = if abs_row == r2 { c2 } else { usize::MAX };
+                if start_col < end_col {
+                    *line = highlight_line_range(line, start_col, end_col);
+                }
+            }
+        }
+
+        let title = if self.has_selection() {
+            " Chat (selected — Ctrl+Shift+C / Ctrl+C / right-click copy · Esc clear) "
+        } else if !self.auto_scroll && self.max_scroll > 0 {
             " Chat (scrolled — wheel/PgDn to bottom) "
         } else {
             " Chat "
@@ -3420,6 +3560,84 @@ impl App {
                 .thumb_style(Style::default().fg(Color::Rgb(78, 92, 118)))
                 .track_style(Style::default().fg(Color::Rgb(34, 40, 52)));
             f.render_stateful_widget(sb, area, &mut sb_state);
+        }
+    }
+
+    fn has_no_fullscreen_modal(&self) -> bool {
+        self.setup.is_none()
+            && self.settings_modal.is_none()
+            && self.provider_modal.is_none()
+            && self.diff_viewer.is_none()
+            && self.artifact_modal.is_none()
+            && self.artifact_viewer.is_none()
+            && self.queue_modal.is_none()
+            && self.ps_modal.is_none()
+            && self.mcp_modal.is_none()
+            && self.sessions_picker.is_none()
+    }
+
+    fn has_selection(&self) -> bool {
+        self.normalized_selection().is_some()
+    }
+
+    fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+        self.sel_cursor = None;
+        self.sel_dragging = false;
+        self.sel_down_pos = None;
+    }
+
+    fn normalized_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = (self.sel_anchor?, self.sel_cursor?);
+        if a == b {
+            None
+        } else if a < b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    fn word_bounds_at(&self, abs_row: usize, col: usize) -> Option<(usize, usize)> {
+        let idx = abs_row.checked_sub(self.visible_chat_start)?;
+        let line = self.visible_chat_lines.get(idx)?;
+        word_col_bounds(line, col)
+    }
+
+    fn extract_selected_text(&self) -> Option<String> {
+        let ((r1, c1), (r2, c2)) = self.normalized_selection()?;
+        let mut out_lines: Vec<String> = Vec::new();
+        let multi = r2 > r1;
+        for abs_row in r1..=r2 {
+            let Some(idx) = abs_row.checked_sub(self.visible_chat_start) else {
+                continue;
+            };
+            let Some(line) = self.visible_chat_lines.get(idx) else {
+                continue;
+            };
+            let start_col = if abs_row == r1 { c1 } else { 0 };
+            let end_col = if abs_row == r2 { c2 } else { usize::MAX };
+            let mut s = extract_line_range(line, start_col, end_col);
+            if multi {
+                s = s.trim_end().to_string();
+            }
+            out_lines.push(s);
+        }
+        let joined = out_lines.join("\n");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
+        }
+    }
+
+    fn copy_selection_to_clipboard(&mut self) {
+        if let Some(text) = self.extract_selected_text() {
+            let n = text.chars().count();
+            let via = copy_to_clipboard(&text);
+            self.items.push(ChatItem::Notice(format!(
+                "Copied {n} chars to clipboard ({via})."
+            )));
         }
     }
 
@@ -3559,8 +3777,8 @@ impl App {
     fn input_box_height(&self, area: Rect) -> u16 {
         let inner_w = area.width.saturating_sub(2).max(1) as usize;
         let (lines, _) = wrap_input_lines(&self.input, self.cursor_pos, inner_w, "|");
-        let desired = (lines.len() as u16).saturating_add(2).max(4);
-        let max_h = (area.height / 3).max(4).min(10);
+        let desired = (lines.len() as u16).saturating_add(2).max(3);
+        let max_h = (area.height / 3).max(3).min(10);
         desired.min(max_h)
     }
 
@@ -4184,6 +4402,12 @@ impl App {
             row(14, "Input Cost / 1M ($)", state.input_cost_per_1m.clone(), "USD"),
             row(15, "Output Cost / 1M ($)", state.output_cost_per_1m.clone(), "USD"),
             row(16, "Cached Cost / 1M ($)", state.cached_cost_per_1m.clone(), "USD"),
+            row(
+                17,
+                "Auto-Copy on Select",
+                if state.auto_copy_on_select { "on".into() } else { "off".into() },
+                "←/→ or Space",
+            ),
             Line::raw(""),
             Line::from(Span::styled(
                 " [↑↓/Tab] Field   [←→] Adjust   [Enter] Save & apply   [Esc] Cancel",
@@ -5466,6 +5690,93 @@ fn extract_last_code_block(md: &str) -> Option<String> {
         }
     }
     last
+}
+
+fn highlight_line_range(line: &Line<'static>, start_col: usize, end_col: usize) -> Line<'static> {
+    let sel_style = Style::default()
+        .bg(Color::Rgb(58, 92, 148))
+        .fg(Color::Rgb(245, 248, 255));
+    let mut out_spans: Vec<Span<'static>> = Vec::new();
+    let mut col = 0usize;
+    for span in &line.spans {
+        let mut buf = String::new();
+        let mut buf_sel = false;
+        let mut started = false;
+        for ch in span.content.chars() {
+            let cw = char_col_width(ch);
+            let in_sel = col >= start_col && col < end_col;
+            if started && in_sel != buf_sel {
+                let st = if buf_sel { sel_style } else { span.style };
+                out_spans.push(Span::styled(std::mem::take(&mut buf), st));
+            }
+            buf_sel = in_sel;
+            started = true;
+            buf.push(ch);
+            col += cw;
+        }
+        if !buf.is_empty() {
+            let st = if buf_sel { sel_style } else { span.style };
+            out_spans.push(Span::styled(buf, st));
+        }
+    }
+    Line::from(out_spans)
+}
+
+fn extract_line_range(line: &Line<'static>, start_col: usize, end_col: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let cw = char_col_width(ch);
+            if col >= end_col {
+                return out;
+            }
+            if col >= start_col {
+                out.push(ch);
+            }
+            col += cw;
+        }
+    }
+    out
+}
+
+fn word_col_bounds(line: &Line<'static>, target_col: usize) -> Option<(usize, usize)> {
+    let mut cells: Vec<(usize, usize, char)> = Vec::new();
+    let mut col = 0usize;
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let cw = char_col_width(ch);
+            cells.push((col, col + cw, ch));
+            col += cw;
+        }
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    let idx = cells
+        .iter()
+        .position(|(s, e, _)| target_col >= *s && target_col < *e)?;
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '.';
+    let target_is_word = is_word(cells[idx].2);
+    let target_is_ws = cells[idx].2.is_whitespace();
+    let same_class = |c: char| {
+        if target_is_ws {
+            c.is_whitespace()
+        } else if target_is_word {
+            is_word(c)
+        } else {
+            !c.is_whitespace() && !is_word(c)
+        }
+    };
+    let mut left = idx;
+    while left > 0 && same_class(cells[left - 1].2) {
+        left -= 1;
+    }
+    let mut right = idx;
+    while right + 1 < cells.len() && same_class(cells[right + 1].2) {
+        right += 1;
+    }
+    Some((cells[left].0, cells[right].1))
 }
 
 fn copy_to_clipboard(text: &str) -> &'static str {

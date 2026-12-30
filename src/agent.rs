@@ -666,6 +666,7 @@ impl AgentRuntime {
                     compact_threshold_ratio,
                     max_steps_per_turn,
                     lazy_unload_turns,
+                    auto_copy_on_select,
                     spill_threshold_chars,
                     searxng_url,
                     chrome_path,
@@ -690,6 +691,7 @@ impl AgentRuntime {
                     self.cfg.compact_threshold_ratio = compact_threshold_ratio.clamp(0.3, 0.95);
                     self.cfg.max_steps_per_turn = max_steps_per_turn.clamp(1, 100);
                     self.cfg.lazy_unload_turns = lazy_unload_turns;
+                    self.cfg.auto_copy_on_select = auto_copy_on_select;
                     self.cfg.spill_threshold_chars = spill_threshold_chars.max(400);
                     self.cfg.searxng_url = searxng_url
                         .map(|s| s.trim().trim_end_matches('/').to_string())

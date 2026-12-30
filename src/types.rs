@@ -490,6 +490,7 @@ pub enum UiCommand {
         compact_threshold_ratio: f32,
         max_steps_per_turn: usize,
         lazy_unload_turns: usize,
+        auto_copy_on_select: bool,
         spill_threshold_chars: usize,
         searxng_url: Option<String>,
         chrome_path: Option<String>,

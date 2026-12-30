@@ -78,6 +78,8 @@ pub struct Config {
     pub compact_threshold_ratio: f32,
     #[serde(default = "default_lazy_unload_turns")]
     pub lazy_unload_turns: usize,
+    #[serde(default)]
+    pub auto_copy_on_select: bool,
     #[serde(default = "default_spill_threshold")]
     pub spill_threshold_chars: usize,
     #[serde(default = "default_max_steps")]
@@ -148,6 +150,7 @@ impl Default for Config {
             max_context_tokens: default_max_context(),
             compact_threshold_ratio: default_compact_ratio(),
             lazy_unload_turns: default_lazy_unload_turns(),
+            auto_copy_on_select: false,
             spill_threshold_chars: default_spill_threshold(),
             max_steps_per_turn: default_max_steps(),
             searxng_url: None,
