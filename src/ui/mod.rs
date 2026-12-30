@@ -1537,6 +1537,7 @@ impl App {
                 self.cursor_pos = start;
                 self.slash_dismissed = false;
                 self.slash_idx = 0;
+                self.refresh_at_completions();
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let start = self.current_line_start();
@@ -1544,12 +1545,14 @@ impl App {
                 self.cursor_pos = start;
                 self.slash_dismissed = false;
                 self.slash_idx = 0;
+                self.refresh_at_completions();
             }
             KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let end = self.current_line_end();
                 self.input.drain(self.cursor_pos..end);
                 self.slash_dismissed = false;
                 self.slash_idx = 0;
+                self.refresh_at_completions();
             }
             KeyCode::Up => {
                 if let Some(new_pos) = self.move_cursor_up() {
@@ -1600,6 +1603,7 @@ impl App {
                 }
                 self.slash_dismissed = false;
                 self.slash_idx = 0;
+                self.refresh_at_completions();
             }
             KeyCode::Delete => {
                 if self.cursor_pos < self.input.len() {
@@ -1608,12 +1612,14 @@ impl App {
                 }
                 self.slash_dismissed = false;
                 self.slash_idx = 0;
+                self.refresh_at_completions();
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.input.insert(self.cursor_pos, c);
                 self.cursor_pos += c.len_utf8();
                 self.slash_dismissed = false;
                 self.slash_idx = 0;
+                self.refresh_at_completions();
             }
             _ => {}
         }
@@ -2431,8 +2437,27 @@ impl App {
     }
 
     fn current_at_mention_prefix(&self) -> Option<String> {
-        let last_word = self.input.split_whitespace().last()?;
-        last_word.strip_prefix('@').map(|s| s.to_string())
+        let pos = self.cursor_pos.min(self.input.len());
+        let before = &self.input[..pos];
+        let token_start = before
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + before[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
+            .unwrap_or(0);
+        let token = &before[token_start..];
+        token.strip_prefix('@').map(|s| s.to_string())
+    }
+
+    fn refresh_at_completions(&mut self) {
+        if let Some(prefix) = self.current_at_mention_prefix() {
+            let matches = list_workspace_files(&self.cwd, &prefix, 10);
+            self.completions = matches;
+            if self.completion_idx >= self.completions.len() {
+                self.completion_idx = 0;
+            }
+        } else {
+            self.completions.clear();
+            self.completion_idx = 0;
+        }
     }
 
     fn prev_char_boundary(&self) -> usize {
@@ -2543,11 +2568,17 @@ impl App {
     }
 
     fn apply_mention_completion(&mut self, path: &str) {
-        if let Some(pos) = self.input.rfind('@') {
-            self.input.truncate(pos + 1);
-            self.input.push_str(path);
-            self.input.push(' ');
-            self.cursor_pos = self.input.len();
+        let pos = self.cursor_pos.min(self.input.len());
+        let before = &self.input[..pos];
+        let token_start = before
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + before[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
+            .unwrap_or(0);
+        if let Some(at_rel) = before[token_start..].find('@') {
+            let replace_from = token_start + at_rel + 1;
+            let inserted = format!("{path} ");
+            self.input.replace_range(replace_from..pos, &inserted);
+            self.cursor_pos = replace_from + inserted.len();
         }
     }
 
@@ -4136,7 +4167,7 @@ impl App {
                     .borders(Borders::ALL)
                     .border_style(Theme::border_focus())
                     .style(Style::default().bg(Theme::BG_MODAL))
-                    .title(" @file "),
+                    .title(" @file — [↑↓] Select  [Tab/Enter] Insert  [Esc] Close "),
             ),
             rect,
         );
