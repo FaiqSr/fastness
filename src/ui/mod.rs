@@ -3330,6 +3330,12 @@ impl App {
                                         bstyle,
                                     ),
                                 ]));
+                                let is_diff_output = matches!(
+                                    card.name.as_str(),
+                                    "write_file" | "edit_file"
+                                ) || display_output.starts_with("diff ")
+                                    || display_output.starts_with("@@ ")
+                                    || display_output.contains("\n@@ ");
                                 for ol in display_output.lines() {
                                     let (line_text, st) =
                                         if !card_expanded && ol.starts_with('…') {
@@ -3339,21 +3345,27 @@ impl App {
                                                     .fg(Theme::ACCENT)
                                                     .add_modifier(Modifier::ITALIC),
                                             )
-                                        } else if ol.starts_with('+') && !ol.starts_with("+++") {
+                                        } else if is_diff_output
+                                            && ol.starts_with('+')
+                                            && !ol.starts_with("+++")
+                                        {
                                             (
                                                 ol.to_string(),
                                                 Style::default()
                                                     .fg(Theme::OK)
                                                     .bg(Color::Rgb(20, 42, 30)),
                                             )
-                                        } else if ol.starts_with('-') && !ol.starts_with("---") {
+                                        } else if is_diff_output
+                                            && ol.starts_with('-')
+                                            && !ol.starts_with("---")
+                                        {
                                             (
                                                 ol.to_string(),
                                                 Style::default()
                                                     .fg(Theme::DANGER)
                                                     .bg(Color::Rgb(46, 22, 26)),
                                             )
-                                        } else if ol.starts_with("@@") {
+                                        } else if is_diff_output && ol.starts_with("@@") {
                                             (ol.to_string(), Style::default().fg(Theme::ACCENT))
                                         } else {
                                             (ol.to_string(), Theme::muted())
@@ -3392,16 +3404,27 @@ impl App {
                             ),
                             Span::styled(command.clone(), Style::default().fg(Color::White)),
                         ]));
+                        let is_diff_output = command.contains("git diff")
+                            || output.starts_with("diff ")
+                            || output.starts_with("@@ ")
+                            || output.contains("\n@@ ");
                         for ol in output.lines().take(60) {
-                            let st = if ol.starts_with('+') && !ol.starts_with("+++") {
+                            let st = if is_diff_output
+                                && ol.starts_with('+')
+                                && !ol.starts_with("+++")
+                            {
                                 Style::default().fg(Theme::OK).bg(Color::Rgb(20, 42, 30))
-                            } else if ol.starts_with('-') && !ol.starts_with("---") {
+                            } else if is_diff_output
+                                && ol.starts_with('-')
+                                && !ol.starts_with("---")
+                            {
                                 Style::default().fg(Theme::DANGER).bg(Color::Rgb(46, 22, 26))
-                            } else if ol.starts_with("@@") {
+                            } else if is_diff_output && ol.starts_with("@@") {
                                 Style::default().fg(Theme::ACCENT)
-                            } else if ol.starts_with("diff ")
-                                || ol.starts_with("+++ ")
-                                || ol.starts_with("--- ")
+                            } else if is_diff_output
+                                && (ol.starts_with("diff ")
+                                    || ol.starts_with("+++ ")
+                                    || ol.starts_with("--- "))
                             {
                                 Theme::text().add_modifier(Modifier::BOLD)
                             } else {

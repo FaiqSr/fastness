@@ -482,6 +482,11 @@ impl ToolRegistry {
             || low.contains("refactor")
             || low.contains("patch ")
             || low.contains("rename ")
+            || low.contains("buat ")
+            || low.contains("bikin ")
+            || low.contains("tambah ")
+            || low.contains("update ")
+            || low.contains("hapus ")
             || low.contains("cari file")
             || low.contains("grep ")
         {

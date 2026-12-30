@@ -1537,6 +1537,7 @@ impl AgentRuntime {
                 Ok((lines.join("\n"), true))
             }
             "shell" => run_shell(args, &self.cwd).await.map(|(mut out, ok)| {
+                let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                 let bad_chars = out
                     .chars()
                     .take(2048)
@@ -1545,6 +1546,14 @@ impl AgentRuntime {
                 if bad_chars >= 4 {
                     out.push_str(
                         "\n[hint: output looks binary; use 'file' or 'strings' instead of dumping raw bytes]",
+                    );
+                }
+                let looks_like_shell_edit = cmd.contains("sed -i")
+                    || ((cmd.contains("python3") || cmd.contains("python "))
+                        && (cmd.contains(".write(") || cmd.contains("write_text(") || cmd.contains(".replace(")));
+                if looks_like_shell_edit {
+                    out.push_str(
+                        "\n[hint: prefer edit_file for file edits so diffs and /undo are tracked]",
                     );
                 }
                 (out, ok)
