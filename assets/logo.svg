@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 180" width="640" height="180" role="img" aria-label="fastness logo">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1a2030"/>
+      <stop offset="100%" stop-color="#10141d"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5ca9ff"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#5ca9ff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#4ade80" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer dark canvas -->
+  <rect width="640" height="180" rx="24" fill="url(#bg)"/>
+  <rect x="1" y="1" width="638" height="178" rx="23" fill="none" stroke="#2a3346" stroke-width="2"/>
+
+  <!-- Subtle left accent glow -->
+  <rect x="2" y="2" width="220" height="176" rx="22" fill="url(#glow)"/>
+
+  <!-- Icon mark: rounded terminal tile -->
+  <g transform="translate(36, 30)">
+    <rect width="120" height="120" rx="26" fill="#0d111a" stroke="#2f3b52" stroke-width="2.5"/>
+    <!-- Speed chevron > -->
+    <path d="M27 36 L58 60 L27 84" fill="none" stroke="url(#accent)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Sharp lightning bolt (speed/fastness) -->
+    <path d="M84 28 L66 60 L79 60 L72 86 L95 51 L81 51 Z" fill="#4ade80"/>
+    <!-- Minimal prompt cursor bar -->
+    <path d="M58 92 L82 92" fill="none" stroke="#5ca9ff" stroke-width="7" stroke-linecap="round"/>
+  </g>
+
+  <!-- Wordmark -->
+  <text x="182" y="102" font-family="ui-monospace, 'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="68" font-weight="700" letter-spacing="-2" fill="#e2e8f0">fastness</text>
+
+  <!-- Tagline -->
+  <text x="185" y="134" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="18" font-weight="500" letter-spacing="0.4" fill="#8291aa">ultra-minimal context terminal agentic AI</text>
+</svg>

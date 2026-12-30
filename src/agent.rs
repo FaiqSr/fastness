@@ -184,6 +184,44 @@ fn describe_tool_action(name: &str, args: &Value, cwd: &std::path::Path) -> Stri
     }
 }
 
+fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn load_image_data_url(path: &std::path::Path, mime: &str) -> Result<(String, usize)> {
+    const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_IMAGE_BYTES {
+        anyhow::bail!("image exceeds 10 MB limit ({} bytes)", meta.len());
+    }
+    let bytes = std::fs::read(path)?;
+    let b64 = base64_encode_bytes(&bytes);
+    Ok((format!("data:{mime};base64,{b64}"), bytes.len()))
+}
+
+fn base64_encode_bytes(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 63] as char);
+        out.push(TABLE[(n >> 12) & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n & 63] as char } else { '=' });
+    }
+    out
+}
+
 fn find_git_repo(cwd: &std::path::Path) -> Option<PathBuf> {
     if cwd.ancestors().any(|p| p.join(".git").exists()) {
         return Some(cwd.to_path_buf());
@@ -255,7 +293,23 @@ impl AgentRuntime {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Err(e) = self.handle_user_turn(trimmed).await {
+                    if let Err(e) = self.handle_user_turn_with_images(trimmed, Vec::new()).await {
+                        let _ = self.tx.send(AgentEvent::Error(e.to_string()));
+                    }
+                    self.emit_git_status();
+                    let _ = self.tx.send(AgentEvent::TurnFinished);
+                }
+                UiCommand::SendPromptWithImages { text, images } => {
+                    let trimmed = text.trim().to_string();
+                    if trimmed.is_empty() && images.is_empty() {
+                        continue;
+                    }
+                    let prompt = if trimmed.is_empty() {
+                        "Describe this image.".to_string()
+                    } else {
+                        trimmed
+                    };
+                    if let Err(e) = self.handle_user_turn_with_images(prompt, images).await {
                         let _ = self.tx.send(AgentEvent::Error(e.to_string()));
                     }
                     self.emit_git_status();
@@ -446,6 +500,31 @@ impl AgentRuntime {
                         self.reload_mcp().await;
                         let _ = self.tx.send(AgentEvent::SystemNotice(format!(
                             "Removed MCP server '{name}'."
+                        )));
+                    }
+                }
+                UiCommand::DisconnectMcpServer(name) => {
+                    if self.mcp.disconnect(&name) {
+                        self.registry = ToolRegistry::new(&self.mcp.tools);
+                        let _ = self
+                            .tx
+                            .send(AgentEvent::McpStatusUpdated(self.mcp.statuses.clone()));
+                        self.emit_context_update();
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Disconnected MCP server '{name}'."
+                        )));
+                    }
+                }
+                UiCommand::ConnectMcpServer(name) => {
+                    if let Some(cfg) = self.cfg.mcp_servers.get(&name).cloned() {
+                        self.mcp.connect_one(&name, &cfg).await;
+                        self.registry = ToolRegistry::new(&self.mcp.tools);
+                        let _ = self
+                            .tx
+                            .send(AgentEvent::McpStatusUpdated(self.mcp.statuses.clone()));
+                        self.emit_context_update();
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Reconnected MCP server '{name}'."
                         )));
                     }
                 }
@@ -794,8 +873,9 @@ impl AgentRuntime {
         });
     }
 
-    fn expand_file_mentions(&self, text: &str) -> String {
+    fn expand_file_mentions(&self, text: &str) -> (String, Vec<String>) {
         let mut attachments = Vec::new();
+        let mut images = Vec::new();
         for token in text.split_whitespace() {
             if let Some(raw) = token.strip_prefix('@') {
                 let clean = raw.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']'));
@@ -804,7 +884,22 @@ impl AgentRuntime {
                 }
                 let p = crate::tools::resolve_path(&self.cwd, clean);
                 if p.is_file() {
-                    if let Ok(content) = std::fs::read_to_string(&p) {
+                    if let Some(mime) = image_mime_for_path(&p) {
+                        match load_image_data_url(&p, mime) {
+                            Ok((url, bytes_len)) => {
+                                images.push(url);
+                                let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                                    "Attached image: {clean} ({} KB)",
+                                    (bytes_len + 1023) / 1024
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = self.tx.send(AgentEvent::Error(format!(
+                                    "Failed attaching image {clean}: {e}"
+                                )));
+                            }
+                        }
+                    } else if let Ok(content) = std::fs::read_to_string(&p) {
                         let (compact, _) = spill_or_truncate(
                             &content,
                             3000,
@@ -816,14 +911,23 @@ impl AgentRuntime {
                 }
             }
         }
-        if attachments.is_empty() {
+        let expanded = if attachments.is_empty() {
             text.to_string()
         } else {
             format!("{text}\n\n{}", attachments.join("\n\n"))
-        }
+        };
+        (expanded, images)
     }
 
     async fn handle_user_turn(&mut self, raw_text: String) -> Result<()> {
+        self.handle_user_turn_with_images(raw_text, Vec::new()).await
+    }
+
+    async fn handle_user_turn_with_images(
+        &mut self,
+        raw_text: String,
+        extra_images: Vec<String>,
+    ) -> Result<()> {
         if self.cfg.needs_setup() {
             anyhow::bail!("API key missing. Set OPENAI_API_KEY or configure ~/.config/fastness/config.toml");
         }
@@ -842,10 +946,15 @@ impl AgentRuntime {
             )));
         }
 
-        let expanded = self.expand_file_mentions(&raw_text);
+        // Zero-token intent preload to avoid extra load_tools round-trips on Turn 1
+        let _ = self.registry.preload_for_intent(&raw_text, self.turn_number);
+
+        let (expanded, mut images) = self.expand_file_mentions(&raw_text);
+        images.extend(extra_images);
         let preview: String = raw_text.chars().take(60).collect();
         self.undo.begin_turn(self.history.len(), &preview);
-        let user_msg = Message::user(expanded);
+        let mut user_msg = Message::user(expanded);
+        user_msg.images = images;
         let _ = self.session.append(&user_msg);
         self.history.push(user_msg);
         self.emit_context_update();
@@ -1254,8 +1363,9 @@ impl AgentRuntime {
 
     fn pop_and_record_steer(&mut self) -> Option<String> {
         let msg = self.pending_steer.pop_front()?;
-        let expanded = self.expand_file_mentions(&msg);
-        let user_msg = Message::user(expanded);
+        let (expanded, images) = self.expand_file_mentions(&msg);
+        let mut user_msg = Message::user(expanded);
+        user_msg.images = images;
         let _ = self.session.append(&user_msg);
         self.history.push(user_msg);
         self.emit_context_update();
@@ -1392,9 +1502,16 @@ impl AgentRuntime {
                     .unwrap_or_default();
                 let (loaded_tools, not_in_tools) = self.registry.load(&names, self.turn_number);
                 let mut skill_bodies = Vec::new();
+                let mut mcp_groups = Vec::new();
                 let mut missing = Vec::new();
                 for candidate in not_in_tools {
-                    if let Some(sk) = self.skills.iter_mut().find(|s| s.name == candidate) {
+                    if let Some((srv, items)) = self.registry.expand_mcp_group(&candidate) {
+                        mcp_groups.push(format!(
+                            "MCP {srv} ({} tools — call load_tools([name]) to load schema): {}",
+                            items.len(),
+                            items.join(", ")
+                        ));
+                    } else if let Some(sk) = self.skills.iter_mut().find(|s| s.name == candidate) {
                         sk.loaded = true;
                         skill_bodies.push(format!("# Skill: {}\n{}", sk.name, sk.body));
                     } else {
@@ -1405,6 +1522,9 @@ impl AgentRuntime {
                 if !loaded_tools.is_empty() {
                     lines.push(format!("Loaded tools: {}", loaded_tools.join(", ")));
                 }
+                if !mcp_groups.is_empty() {
+                    lines.push(mcp_groups.join("\n"));
+                }
                 if !skill_bodies.is_empty() {
                     lines.push(skill_bodies.join("\n\n"));
                 }
@@ -1413,7 +1533,19 @@ impl AgentRuntime {
                 }
                 Ok((lines.join("\n"), true))
             }
-            "shell" => run_shell(args, &self.cwd).await,
+            "shell" => run_shell(args, &self.cwd).await.map(|(mut out, ok)| {
+                let bad_chars = out
+                    .chars()
+                    .take(2048)
+                    .filter(|&c| c == '\0' || c == '\u{FFFD}')
+                    .count();
+                if bad_chars >= 4 {
+                    out.push_str(
+                        "\n[hint: output looks binary; use 'file' or 'strings' instead of dumping raw bytes]",
+                    );
+                }
+                (out, ok)
+            }),
             "read_file" => read_file(args, &self.cwd).map(|s| (s, true)),
             "write_file" => {
                 if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
@@ -1635,6 +1767,7 @@ Commands:
   /status          Show git status --short (0 LLM tokens)
   /copy [code]     Copy last AI reply or code block to clipboard
   /ps              Background processes & live logs
+  /image <p> [q]   Send an image to vision model (or use @file.png)
   /queue           Manage queued messages
   /find <text>     Search & jump in chat history
   /settings        Model settings (effort, temp, top_p, max_tokens)
@@ -1655,6 +1788,24 @@ Commands:
             "/auto" => {
                 self.auto_mode = !self.auto_mode;
                 let _ = self.tx.send(AgentEvent::AutoModeChanged(self.auto_mode));
+            }
+            "/image" => {
+                if let Some((path_tok, rest)) = arg.split_first() {
+                    let prompt = if rest.is_empty() {
+                        format!("@{path_tok} Describe this image.")
+                    } else {
+                        format!("@{path_tok} {}", rest.join(" "))
+                    };
+                    if let Err(e) = self.handle_user_turn(prompt).await {
+                        let _ = self.tx.send(AgentEvent::Error(e.to_string()));
+                    }
+                    self.emit_git_status();
+                    let _ = self.tx.send(AgentEvent::TurnFinished);
+                } else {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(
+                        "Usage: /image <path.png> [question] — or just mention @path.png in any message.".into(),
+                    ));
+                }
             }
             "/undo" => match self.undo.rewind_last_turn() {
                 Ok(Some((hlen, preview, file_actions))) => {

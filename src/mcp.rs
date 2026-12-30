@@ -302,6 +302,76 @@ pub struct McpManager {
 }
 
 impl McpManager {
+    pub fn disconnect(&mut self, name: &str) -> bool {
+        let had_conn = self.connections.remove(name).is_some();
+        self.tools.retain(|t| t.server_name != name);
+        let mut found_status = false;
+        for s in &mut self.statuses {
+            if s.name == name {
+                s.tool_count = 0;
+                s.error = Some("disconnected".to_string());
+                found_status = true;
+            }
+        }
+        had_conn || found_status
+    }
+
+    pub async fn connect_one(&mut self, name: &str, cfg: &McpServerConfig) {
+        self.connections.remove(name);
+        self.tools.retain(|t| t.server_name != name);
+        self.statuses.retain(|s| s.name != name);
+
+        let transport_label = if cfg.url.is_some() { "http" } else { "stdio" };
+        let connect_res = tokio::time::timeout(
+            Duration::from_secs(12),
+            McpConnection::connect(name, cfg),
+        )
+        .await;
+
+        match connect_res {
+            Ok(Ok(mut conn)) => match conn.list_tools().await {
+                Ok(tools) => {
+                    let count = tools.len();
+                    let label = conn.transport_label.clone();
+                    self.tools.extend(tools);
+                    self.statuses.push(McpServerStatus {
+                        name: name.to_string(),
+                        transport: label,
+                        tool_count: count,
+                        error: None,
+                    });
+                    self.connections
+                        .insert(name.to_string(), Arc::new(Mutex::new(conn)));
+                }
+                Err(e) => {
+                    self.statuses.push(McpServerStatus {
+                        name: name.to_string(),
+                        transport: transport_label.to_string(),
+                        tool_count: 0,
+                        error: Some(format!("tools/list: {e}")),
+                    });
+                }
+            },
+            Ok(Err(e)) => {
+                self.statuses.push(McpServerStatus {
+                    name: name.to_string(),
+                    transport: transport_label.to_string(),
+                    tool_count: 0,
+                    error: Some(e.to_string()),
+                });
+            }
+            Err(_) => {
+                self.statuses.push(McpServerStatus {
+                    name: name.to_string(),
+                    transport: transport_label.to_string(),
+                    tool_count: 0,
+                    error: Some("connection timed out".to_string()),
+                });
+            }
+        }
+        self.statuses.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
     pub async fn connect_all(servers: &BTreeMap<String, McpServerConfig>) -> Self {
         let mut mgr = Self::default();
         for (name, cfg) in servers {

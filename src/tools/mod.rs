@@ -24,6 +24,8 @@ pub struct ToolEntry {
 
 pub struct ToolRegistry {
     pub entries: BTreeMap<String, ToolEntry>,
+    /// Strictly append-only load order for lazy tools so provider prompt cache prefixes stay stable.
+    load_order: Vec<String>,
 }
 
 impl ToolRegistry {
@@ -342,7 +344,10 @@ impl ToolRegistry {
             );
         }
 
-        Self { entries }
+        Self {
+            entries,
+            load_order: Vec::new(),
+        }
     }
 
     pub fn core_schemas(&self) -> Vec<ToolSchema> {
@@ -354,14 +359,19 @@ impl ToolRegistry {
     }
 
     pub fn loaded_lazy_schemas(&self) -> Vec<ToolSchema> {
-        self.entries
-            .values()
-            .filter(|e| !e.is_core && e.loaded)
-            .map(|e| e.schema.clone())
+        self.load_order
+            .iter()
+            .filter_map(|name| {
+                self.entries
+                    .get(name)
+                    .filter(|e| !e.is_core && e.loaded)
+                    .map(|e| e.schema.clone())
+            })
             .collect()
     }
 
-    /// Stable prefix ordering for provider prompt caching: core tools first, then loaded lazy tools.
+    /// Stable prefix ordering for provider prompt caching: core tools first, then loaded lazy tools
+    /// in strict append-only load order (never re-sorting previously loaded tools).
     pub fn active_schemas(&self) -> Vec<ToolSchema> {
         let mut out = self.core_schemas();
         out.extend(self.loaded_lazy_schemas());
@@ -369,13 +379,23 @@ impl ToolRegistry {
     }
 
     /// Compact 1-line index of unloaded lazy/MCP tools and skills.
+    /// MCP tools are collapsed hierarchically by server (`mcp:name(Nt)`) to keep initial context tiny.
     pub fn lazy_index_line(&self, skills: &[SkillEntry]) -> String {
-        let lazy_tools: Vec<String> = self
-            .entries
-            .values()
-            .filter(|e| !e.is_core && !e.loaded)
-            .map(|e| format!("{}({})", e.schema.name, e.hint))
-            .collect();
+        let mut lazy_tools: Vec<String> = Vec::new();
+        let mut mcp_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for e in self.entries.values() {
+            if e.is_core || e.loaded {
+                continue;
+            }
+            if let Some((ref srv, _)) = e.mcp_ref {
+                *mcp_counts.entry(srv.clone()).or_insert(0) += 1;
+            } else {
+                lazy_tools.push(format!("{}({})", e.schema.name, e.hint));
+            }
+        }
+        for (srv, count) in mcp_counts {
+            lazy_tools.push(format!("mcp:{srv}({count}t)"));
+        }
         let mut parts = Vec::new();
         if !lazy_tools.is_empty() {
             parts.push(format!("Lazy: {}", lazy_tools.join(", ")));
@@ -398,11 +418,36 @@ impl ToolRegistry {
         parts.join(" | ")
     }
 
+    /// Expand an MCP server group key like `"mcp:figcraft"` or `"figcraft"` into compact tool hints
+    /// without eagerly injecting every tool's full JSON schema into the prompt.
+    pub fn expand_mcp_group(&self, candidate: &str) -> Option<(String, Vec<String>)> {
+        let srv_name = candidate.strip_prefix("mcp:").unwrap_or(candidate);
+        let list: Vec<String> = self
+            .entries
+            .values()
+            .filter(|e| {
+                e.mcp_ref
+                    .as_ref()
+                    .map(|(s, _)| s == srv_name)
+                    .unwrap_or(false)
+            })
+            .map(|e| format!("{}({})", e.schema.name, e.hint))
+            .collect();
+        if list.is_empty() {
+            None
+        } else {
+            Some((srv_name.to_string(), list))
+        }
+    }
+
     pub fn load(&mut self, names: &[String], current_turn: usize) -> (Vec<String>, Vec<String>) {
         let mut loaded = Vec::new();
         let mut missing = Vec::new();
         for name in names {
             if let Some(entry) = self.entries.get_mut(name) {
+                if !entry.is_core && !entry.loaded {
+                    self.load_order.push(name.clone());
+                }
                 entry.loaded = true;
                 entry.last_used_turn = Some(current_turn);
                 loaded.push(name.clone());
@@ -411,6 +456,47 @@ impl ToolRegistry {
             }
         }
         (loaded, missing)
+    }
+
+    /// Zero-token intent heuristic: preload likely lazy tools before Turn 1 to avoid extra round-trips.
+    pub fn preload_for_intent(&mut self, text: &str, current_turn: usize) -> Vec<String> {
+        let low = text.to_lowercase();
+        let mut want: Vec<&str> = Vec::new();
+        if low.contains("http://") || low.contains("https://") {
+            want.push("web_fetch");
+        }
+        if low.contains("cari di web")
+            || low.contains("search web")
+            || low.contains("web search")
+            || low.contains("google ")
+            || low.contains("berita terbaru")
+        {
+            want.push("web_search");
+            want.push("web_fetch");
+        }
+        if low.contains("edit ")
+            || low.contains("ubah ")
+            || low.contains("ganti ")
+            || low.contains("fix ")
+            || low.contains("perbaiki")
+            || low.contains("refactor")
+            || low.contains("patch ")
+            || low.contains("rename ")
+            || low.contains("cari file")
+            || low.contains("grep ")
+        {
+            want.push("edit_file");
+            want.push("search_files");
+        }
+        let to_load: Vec<String> = want
+            .into_iter()
+            .filter(|n| self.entries.get(*n).map(|e| !e.loaded).unwrap_or(false))
+            .map(String::from)
+            .collect();
+        if to_load.is_empty() {
+            return vec![];
+        }
+        self.load(&to_load, current_turn).0
     }
 
     pub fn unload(&mut self, names: &[String]) -> Vec<String> {
@@ -423,6 +509,9 @@ impl ToolRegistry {
                 }
             }
         }
+        if !unloaded.is_empty() {
+            self.load_order.retain(|n| !unloaded.contains(n));
+        }
         unloaded
     }
 
@@ -434,12 +523,17 @@ impl ToolRegistry {
                 count += 1;
             }
         }
+        self.load_order.clear();
         count
     }
 
     pub fn mark_used(&mut self, name: &str, turn: usize) {
         if let Some(entry) = self.entries.get_mut(name) {
             if !entry.is_core {
+                if !entry.loaded {
+                    entry.loaded = true;
+                    self.load_order.push(name.to_string());
+                }
                 entry.last_used_turn = Some(turn);
             }
         }
@@ -460,6 +554,9 @@ impl ToolRegistry {
                     }
                 }
             }
+        }
+        if !pruned.is_empty() {
+            self.load_order.retain(|n| !pruned.contains(n));
         }
         pruned
     }
@@ -593,5 +690,65 @@ mod tests {
         let pruned = reg.prune_unused(5, 4);
         assert_eq!(pruned, vec!["web_search"]);
         assert_eq!(reg.active_schemas().len(), 4);
+    }
+
+    #[test]
+    fn active_schemas_is_append_only_for_cache() {
+        let mut reg = ToolRegistry::new(&[]);
+        reg.load(&["web_search".into()], 1);
+        reg.load(&["edit_file".into()], 2);
+        let lazy_names: Vec<String> = reg
+            .loaded_lazy_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        // web_search loaded first, so edit_file must stay appended after it
+        assert_eq!(lazy_names, vec!["web_search", "edit_file"]);
+    }
+
+    #[test]
+    fn hierarchical_mcp_index_stays_compact() {
+        let mcp: Vec<McpToolMeta> = (0..25)
+            .map(|i| McpToolMeta {
+                server_name: "figcraft".into(),
+                remote_name: format!("op_{i}"),
+                full_name: format!("mcp__figcraft__op_{i}"),
+                hint: format!("op {i}"),
+                schema: ToolSchema {
+                    name: format!("mcp__figcraft__op_{i}"),
+                    description: "dummy".into(),
+                    parameters: json!({"type": "object"}),
+                },
+            })
+            .collect();
+        let reg = ToolRegistry::new(&mcp);
+        let idx = reg.lazy_index_line(&[]);
+        assert!(idx.contains("mcp:figcraft(25t)"), "got: {idx}");
+        assert!(!idx.contains("mcp__figcraft__op_0"), "got: {idx}");
+        let bd = compute_token_breakdown(&reg.core_schemas(), &[], &idx, None, &[], None);
+        assert!(
+            bd.initial_tokens() < 700,
+            "initial tokens with 25 MCP tools too high: {}",
+            bd.initial_tokens()
+        );
+        let (srv, items) = reg.expand_mcp_group("mcp:figcraft").unwrap();
+        assert_eq!(srv, "figcraft");
+        assert_eq!(items.len(), 25);
+    }
+
+    #[test]
+    fn preload_and_direct_mark_used_autoload() {
+        let mut reg = ToolRegistry::new(&[]);
+        let pre = reg.preload_for_intent("coba edit src/main.rs dan https://example.com", 1);
+        assert!(pre.contains(&"edit_file".to_string()));
+        assert!(pre.contains(&"search_files".to_string()));
+        assert!(pre.contains(&"web_fetch".to_string()));
+
+        // Direct invocation of an unloaded tool marks it loaded for subsequent turns
+        reg.mark_used("bg_logs", 1);
+        assert!(reg
+            .loaded_lazy_schemas()
+            .iter()
+            .any(|s| s.name == "bg_logs"));
     }
 }

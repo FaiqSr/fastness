@@ -186,6 +186,7 @@ const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
     ("/status", "Show git status --short (0 LLM tokens)", false),
     ("/copy", "Copy last AI reply (or `/copy code`)", false),
     ("/ps", "Background processes & live logs", false),
+    ("/image", "Attach & send image (or use @file.png)", true),
     ("/queue", "Manage queued prompts (steer / delete)", false),
     ("/find", "Search & jump in chat history", true),
     ("/undo", "Rewind last chat turn & revert its file edits", false),
@@ -315,6 +316,7 @@ pub struct App {
 
     input: String,
     cursor_pos: usize,
+    pending_images: Vec<(String, String)>, // (label, data_url)
     input_history: Vec<String>,
     history_idx: Option<usize>,
     queued_prompts: VecDeque<String>,
@@ -435,6 +437,7 @@ impl App {
             auto_scroll: true,
             input: String::new(),
             cursor_pos: 0,
+            pending_images: Vec::new(),
             input_history: Vec::new(),
             history_idx: None,
             queued_prompts: VecDeque::new(),
@@ -1086,6 +1089,30 @@ impl App {
         // Toggle thinking blocks
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t') {
             self.expand_thinking = !self.expand_thinking;
+            return;
+        }
+
+        // Paste image (or text) from clipboard via Ctrl+V
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('v') {
+            match paste_image_from_clipboard() {
+                Some((mime, bytes)) => {
+                    let kb = (bytes.len() + 1023) / 1024;
+                    let b64 = base64_encode(&bytes);
+                    let url = format!("data:{mime};base64,{b64}");
+                    let idx = self.pending_images.len() + 1;
+                    let label = format!("pasted-{idx} ({kb} KB)");
+                    self.pending_images.push((label.clone(), url));
+                    self.items.push(ChatItem::Notice(format!(
+                        "Pasted image: {label} — press Enter to send."
+                    )));
+                }
+                None => {
+                    if let Some(text) = paste_text_from_clipboard() {
+                        self.input.insert_str(self.cursor_pos, &text);
+                        self.cursor_pos += text.len();
+                    }
+                }
+            }
             return;
         }
 
@@ -2402,7 +2429,7 @@ impl App {
         let text = std::mem::take(&mut self.input);
         self.cursor_pos = 0;
         let trimmed = text.trim().to_string();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && self.pending_images.is_empty() {
             return;
         }
         self.input_history.push(trimmed.clone());
@@ -2596,6 +2623,26 @@ impl App {
                 "Sent — will enter right after current step/tool finishes.".into(),
             ));
             let _ = self.cmd_tx.send(UiCommand::SteerPrompt(trimmed));
+            return;
+        }
+
+        if !self.pending_images.is_empty() {
+            let imgs: Vec<String> = self
+                .pending_images
+                .drain(..)
+                .map(|(_, url)| url)
+                .collect();
+            let count = imgs.len();
+            let display = if trimmed.is_empty() {
+                format!("[{count} pasted image(s)]")
+            } else {
+                format!("{trimmed} [{count} image(s)]")
+            };
+            self.items.push(ChatItem::User(display));
+            let _ = self.cmd_tx.send(UiCommand::SendPromptWithImages {
+                text: trimmed,
+                images: imgs,
+            });
             return;
         }
 
@@ -2981,17 +3028,27 @@ impl App {
 
                             let push_box_row =
                                 |target: &mut Vec<Line<'static>>, text: &str, style: Style| {
-                                    let clipped: String = if text.chars().count() > content_w {
-                                        let mut s: String = text
-                                            .chars()
-                                            .take(content_w.saturating_sub(1))
-                                            .collect();
-                                        s.push('…');
-                                        s
-                                    } else {
-                                        text.to_string()
-                                    };
-                                    let pad = content_w.saturating_sub(clipped.chars().count());
+                                    let safe = sanitize_for_tui(text);
+                                    let mut col_w = 0usize;
+                                    let mut clipped = String::new();
+                                    let mut truncated = false;
+                                    for ch in safe.chars() {
+                                        let cw = char_col_width(ch);
+                                        if col_w + cw > content_w {
+                                            truncated = true;
+                                            break;
+                                        }
+                                        clipped.push(ch);
+                                        col_w += cw;
+                                    }
+                                    if truncated && !clipped.is_empty() {
+                                        if let Some(last) = clipped.pop() {
+                                            col_w = col_w.saturating_sub(char_col_width(last));
+                                        }
+                                        clipped.push('…');
+                                        col_w += 1;
+                                    }
+                                    let pad = content_w.saturating_sub(col_w);
                                     let row_style = if style.bg.is_none() {
                                         style.bg(Theme::BG_CARD)
                                     } else {
@@ -3425,6 +3482,16 @@ impl App {
         );
 
         // 3. Tools & Skills
+        let max_tool_w = chunks[2].width.saturating_sub(6) as usize;
+        let clip_name = |name: &str| -> String {
+            if name.chars().count() > max_tool_w {
+                let mut s: String = name.chars().take(max_tool_w.saturating_sub(1)).collect();
+                s.push('…');
+                s
+            } else {
+                name.to_string()
+            }
+        };
         let mut tool_items: Vec<ListItem> = self
             .tools
             .iter()
@@ -3436,7 +3503,7 @@ impl App {
                 };
                 ListItem::new(Line::from(vec![
                     Span::styled(format!(" {mark} "), style),
-                    Span::styled(t.name.clone(), if t.active { Theme::text() } else { Theme::muted() }),
+                    Span::styled(clip_name(&t.name), if t.active { Theme::text() } else { Theme::muted() }),
                 ]))
             })
             .collect();
@@ -3444,7 +3511,7 @@ impl App {
             let mark = if sk.loaded { "★" } else { "☆" };
             tool_items.push(ListItem::new(Line::from(vec![
                 Span::styled(format!(" {mark} "), Style::default().fg(Theme::REASONING)),
-                Span::styled(format!("skill:{}", sk.name), Theme::muted()),
+                Span::styled(clip_name(&format!("skill:{}", sk.name)), Theme::muted()),
             ])));
         }
         f.render_widget(
@@ -3512,6 +3579,11 @@ impl App {
                     self.queued_prompts.len()
                 )
             }
+        } else if !self.pending_images.is_empty() {
+            format!(
+                " Message [{} image(s) attached — Enter to send · Ctrl+V paste more] ",
+                self.pending_images.len()
+            )
         } else {
             " Message (!cmd for shell · @file to mention · /help) ".to_string()
         };
@@ -4480,6 +4552,15 @@ impl App {
                 ms.adding = true;
                 ms.field = 0;
             }
+            KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Enter => {
+                if let Some(s) = self.mcp_statuses.get(ms.selected) {
+                    if s.error.is_some() {
+                        let _ = self.cmd_tx.send(UiCommand::ConnectMcpServer(s.name.clone()));
+                    } else {
+                        let _ = self.cmd_tx.send(UiCommand::DisconnectMcpServer(s.name.clone()));
+                    }
+                }
+            }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(s) = self.mcp_statuses.get(ms.selected) {
                     let _ = self.cmd_tx.send(UiCommand::RemoveMcpServer(s.name.clone()));
@@ -4561,6 +4642,7 @@ impl App {
                     let sel = i == ms.selected;
                     let (icon, color, detail) = match &s.error {
                         None => ("●", Theme::OK, format!("{} lazy tools", s.tool_count)),
+                        Some(e) if e == "disconnected" => ("○", Theme::TEXT_MUTED, "disconnected".to_string()),
                         Some(e) => ("✗", Theme::DANGER, e.clone()),
                     };
                     let bg = if sel { Color::Rgb(42, 46, 66) } else { Theme::BG_MODAL };
@@ -4577,7 +4659,7 @@ impl App {
             }
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                " [↑↓] Select   [a] Add server   [d] Remove   [r] Reconnect all   [Esc] Close",
+                " [↑↓] Select   [a] Add   [x/Enter] Disconnect/Connect   [d] Remove   [r] Reconnect all   [Esc] Close",
                 Theme::accent_bold(),
             )));
         }
@@ -4733,7 +4815,7 @@ impl App {
                     } else {
                         Theme::text()
                     };
-                    Line::from(Span::styled(format!(" {l}"), st))
+                    Line::from(Span::styled(format!(" {}", sanitize_for_tui(l)), st))
                 })
                 .collect()
         };
@@ -5419,6 +5501,93 @@ fn copy_to_clipboard(text: &str) -> &'static str {
     "OSC52"
 }
 
+fn paste_image_from_clipboard() -> Option<(&'static str, Vec<u8>)> {
+    use std::process::{Command, Stdio};
+
+    const MAX_BYTES: usize = 10 * 1024 * 1024;
+    let mimes = ["image/png", "image/jpeg", "image/webp"];
+
+    // 1. Wayland: wl-paste
+    if let Ok(types_out) = Command::new("wl-paste")
+        .arg("--list-types")
+        .stderr(Stdio::null())
+        .output()
+    {
+        if types_out.status.success() {
+            let list = String::from_utf8_lossy(&types_out.stdout);
+            for mime in mimes {
+                if list.lines().any(|l| l.trim() == mime) {
+                    if let Ok(img) = Command::new("wl-paste")
+                        .args(["--type", mime])
+                        .stderr(Stdio::null())
+                        .output()
+                    {
+                        if img.status.success()
+                            && !img.stdout.is_empty()
+                            && img.stdout.len() <= MAX_BYTES
+                        {
+                            return Some((mime, img.stdout));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. X11: xclip
+    if let Ok(types_out) = Command::new("xclip")
+        .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
+        .stderr(Stdio::null())
+        .output()
+    {
+        if types_out.status.success() {
+            let list = String::from_utf8_lossy(&types_out.stdout);
+            for mime in mimes {
+                if list.lines().any(|l| l.trim() == mime) {
+                    if let Ok(img) = Command::new("xclip")
+                        .args(["-selection", "clipboard", "-t", mime, "-o"])
+                        .stderr(Stdio::null())
+                        .output()
+                    {
+                        if img.status.success()
+                            && !img.stdout.is_empty()
+                            && img.stdout.len() <= MAX_BYTES
+                        {
+                            return Some((mime, img.stdout));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn paste_text_from_clipboard() -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    for (bin, args) in [
+        ("wl-paste", &["--no-newline"][..]),
+        ("xclip", &["-selection", "clipboard", "-o"][..]),
+        ("xsel", &["--clipboard", "--output"][..]),
+    ] {
+        if let Ok(out) = Command::new(bin)
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
@@ -5777,6 +5946,49 @@ fn build_process_group_line(slice: &[ChatItem], tail_busy: bool, spinner_tick: u
         Span::styled(summary, Theme::text()),
         Span::styled(format!("{elapsed} — Ctrl+O to expand"), Theme::muted()),
     ])
+}
+
+/// Strip ANSI escape codes, control chars, carriage returns, and binary replacement bytes
+/// so raw binary output (e.g. `head /usr/bin/...`) can never corrupt the ratatui terminal buffer.
+fn sanitize_for_tui(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            // Skip ANSI CSI (`ESC [ ... final`) or OSC (`ESC ] ... BEL`) sequences
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\t' {
+            out.push_str("  ");
+        } else if ch == '\u{FFFD}' {
+            out.push('.');
+        } else if ch.is_control() {
+            // Drop \r, \x00..\x1f, \x7f, C1 controls
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Approximate terminal column width (box-drawing, arrows, bullets, middle dot = 1 col; CJK/emoji = 2 cols).

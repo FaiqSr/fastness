@@ -42,6 +42,8 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     #[serde(default = "Utc::now")]
     pub timestamp: DateTime<Utc>,
 }
@@ -55,6 +57,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
             timestamp: Utc::now(),
         }
     }
@@ -67,6 +70,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
             timestamp: Utc::now(),
         }
     }
@@ -83,6 +87,7 @@ impl Message {
             tool_calls,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
             timestamp: Utc::now(),
         }
     }
@@ -99,6 +104,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             name: Some(name.into()),
+            images: Vec::new(),
             timestamp: Utc::now(),
         }
     }
@@ -113,7 +119,22 @@ impl Message {
             Role::Tool => "tool",
         };
         obj.insert("role".into(), Value::String(role_str.into()));
-        obj.insert("content".into(), Value::String(self.content.clone()));
+        if self.role == Role::User && !self.images.is_empty() {
+            let mut parts: Vec<Value> = Vec::with_capacity(self.images.len() + 1);
+            parts.push(serde_json::json!({
+                "type": "text",
+                "text": self.content,
+            }));
+            for data_url in &self.images {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": data_url },
+                }));
+            }
+            obj.insert("content".into(), Value::Array(parts));
+        } else {
+            obj.insert("content".into(), Value::String(self.content.clone()));
+        }
         if let Some(calls) = &self.tool_calls {
             if !calls.is_empty() {
                 obj.insert(
@@ -395,6 +416,10 @@ pub enum AgentEvent {
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     SendPrompt(String),
+    SendPromptWithImages {
+        text: String,
+        images: Vec<String>,
+    },
     /// Inject a user message right after the current tool/step finishes (soft interrupt / steer).
     SteerPrompt(String),
     RunShellEscape(String),
@@ -427,6 +452,8 @@ pub enum UiCommand {
         url: Option<String>,
     },
     RemoveMcpServer(String),
+    DisconnectMcpServer(String),
+    ConnectMcpServer(String),
     ReloadMcpServers,
     #[allow(dead_code)]
     ListProviders,

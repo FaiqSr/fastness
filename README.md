@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="fastness logo" width="480">
+</p>
+
 # fastness
 
 A terminal-based agentic AI built in Rust with an **ultra-minimal initial context (< 700 tokens)**, hybrid lazy tool loading, headless browser automation, MCP client support, and a responsive `ratatui` TUI.
