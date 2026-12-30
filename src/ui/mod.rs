@@ -1193,7 +1193,7 @@ impl App {
             return;
         }
 
-        // Toggle right Inspector sidebar (Ctrl+B, standard shortcut alongside Tab & /inspector)
+        // Toggle right Inspector sidebar (Ctrl+B or /inspector)
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
             self.show_inspector = !self.show_inspector;
             return;
@@ -1490,8 +1490,6 @@ impl App {
                         self.completions = matches;
                         self.completion_idx = 0;
                     }
-                } else {
-                    self.show_inspector = !self.show_inspector;
                 }
             }
             KeyCode::PageUp => {
