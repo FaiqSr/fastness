@@ -325,6 +325,7 @@ pub enum AgentEvent {
     ToolCallGenerating {
         name: String,
         args_len: usize,
+        args_preview: String,
     },
     AssistantMessageComplete {
         content: String,

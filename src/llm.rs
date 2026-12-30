@@ -24,7 +24,8 @@ pub struct LlmClient {
 impl LlmClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(180))
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { http }
@@ -89,7 +90,7 @@ impl LlmClient {
     where
         F: FnMut(&str),
         G: FnMut(&str),
-        H: FnMut(&str, usize),
+        H: FnMut(&str, usize, &str),
     {
         let mut messages = Vec::with_capacity(history.len() + 1);
         messages.push(json!({
@@ -166,7 +167,7 @@ impl LlmClient {
 
         let mut stream = resp.bytes_stream();
         'stream: while let Some(chunk) = stream.next().await {
-            let bytes = chunk.context("error reading SSE stream")?;
+            let bytes = chunk.map_err(|e| anyhow::anyhow!("error reading SSE stream: {e}"))?;
             let text = String::from_utf8_lossy(&bytes);
             line_buf.push_str(&text);
 
@@ -263,7 +264,16 @@ impl LlmClient {
                             }
                         }
                         if !entry.1.is_empty() {
-                            on_tool_delta(&entry.1, entry.2.len());
+                            let tail = if entry.2.len() > 1200 {
+                                let mut s = entry.2.len() - 1200;
+                                while s < entry.2.len() && !entry.2.is_char_boundary(s) {
+                                    s += 1;
+                                }
+                                &entry.2[s..]
+                            } else {
+                                &entry.2
+                            };
+                            on_tool_delta(&entry.1, entry.2.len(), tail);
                         }
                     }
                 }

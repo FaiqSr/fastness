@@ -320,7 +320,7 @@ pub struct App {
     cached_width: usize,
     stream_buf: String,
     reasoning_buf: String,
-    generating_tool: Option<(String, usize)>,
+    generating_tool: Option<(String, usize, String)>,
     scroll_offset: u16,
     max_scroll: u16,
     auto_scroll: bool,
@@ -827,8 +827,12 @@ impl App {
             AgentEvent::ReasoningDelta(d) => {
                 self.reasoning_buf.push_str(&d);
             }
-            AgentEvent::ToolCallGenerating { name, args_len } => {
-                self.generating_tool = Some((name, args_len));
+            AgentEvent::ToolCallGenerating {
+                name,
+                args_len,
+                args_preview,
+            } => {
+                self.generating_tool = Some((name, args_len, args_preview));
             }
             AgentEvent::AssistantMessageComplete {
                 content,
@@ -3004,22 +3008,53 @@ impl App {
                     ChatItem::User(text) => {
                         if i > 0 {
                             item_lines.push(Line::raw(""));
-                            let div_w = inner_width.saturating_sub(2).max(10);
-                            item_lines.push(Line::from(Span::styled(
-                                format!("  {}", "─".repeat(div_w)),
-                                Style::default().fg(Color::Rgb(42, 48, 62)),
-                            )));
                         }
-                        item_lines.push(Line::raw(""));
+                        let box_w = inner_width.saturating_sub(2).max(16);
+                        let content_w = box_w.saturating_sub(6).max(1);
+                        let bg = Color::Rgb(22, 28, 42);
+                        let border_st = Style::default().fg(Color::Rgb(62, 78, 110)).bg(bg);
+                        let text_st = Style::default()
+                            .fg(Color::White)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD);
+                        let prefix_st = Theme::accent_bold().bg(bg);
                         item_lines.push(Line::from(vec![
-                            Span::styled("❯ ", Theme::accent_bold()),
+                            Span::styled("  ", Style::default()),
                             Span::styled(
-                                text.clone(),
-                                Style::default()
-                                    .fg(Color::White)
-                                    .add_modifier(Modifier::BOLD),
+                                format!("╭{}╮", "─".repeat(box_w.saturating_sub(2))),
+                                border_st,
                             ),
                         ]));
+                        for (pi, paragraph) in text.split('\n').enumerate() {
+                            let wrapped = wrap_line_styled(
+                                Line::from(Span::styled(sanitize_for_tui(paragraph), text_st)),
+                                content_w,
+                            );
+                            for (li, wl) in wrapped.into_iter().enumerate() {
+                                let body: String =
+                                    wl.spans.iter().map(|s| s.content.as_ref()).collect();
+                                let body_w: usize = body.chars().map(char_col_width).sum();
+                                let pad = content_w.saturating_sub(body_w);
+                                let lead = if pi == 0 && li == 0 { "❯ " } else { "  " };
+                                let lead_st = if pi == 0 && li == 0 { prefix_st } else { text_st };
+                                item_lines.push(Line::from(vec![
+                                    Span::styled("  ", Style::default()),
+                                    Span::styled("│ ", border_st),
+                                    Span::styled(lead, lead_st),
+                                    Span::styled(body, text_st),
+                                    Span::styled(" ".repeat(pad), text_st),
+                                    Span::styled(" │", border_st),
+                                ]));
+                            }
+                        }
+                        item_lines.push(Line::from(vec![
+                            Span::styled("  ", Style::default()),
+                            Span::styled(
+                                format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+                                border_st,
+                            ),
+                        ]));
+                        item_lines.push(Line::raw(""));
                     }
                     ChatItem::Assistant { content, reasoning } => {
                         if let Some(r) = reasoning {
@@ -3389,13 +3424,18 @@ impl App {
                 live_lines.extend(wrap_line_styled(l, inner_width));
             }
         }
-        if let Some((tname, bytes)) = &self.generating_tool {
+        if let Some((tname, bytes, preview)) = &self.generating_tool {
             let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let spin = spinner[self.spinner_tick % spinner.len()];
             let size_label = if *bytes >= 1000 {
                 format!("{:.1}k bytes", *bytes as f64 / 1000.0)
             } else {
                 format!("{bytes} bytes")
+            };
+            let hint = if self.expand_tools {
+                ""
+            } else {
+                " — Ctrl+O to preview"
             };
             live_lines.push(Line::from(vec![
                 Span::styled(format!("  {spin} "), Theme::warn_bold()),
@@ -3405,8 +3445,24 @@ impl App {
                         .fg(Theme::WARN)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!(" ({size_label})…"), Theme::muted()),
+                Span::styled(format!(" ({size_label}){hint}"), Theme::muted()),
             ]));
+            if self.expand_tools && !preview.is_empty() {
+                let readable = sanitize_for_tui(
+                    &preview
+                        .replace("\\r\\n", "\n")
+                        .replace("\\n", "\n")
+                        .replace("\\t", "  ")
+                        .replace("\\\"", "\""),
+                );
+                let tail_lines: Vec<&str> = readable.lines().collect();
+                let start = tail_lines.len().saturating_sub(12);
+                let dim_style = Style::default().fg(Color::Rgb(115, 125, 145));
+                for raw in &tail_lines[start..] {
+                    let l = Line::from(Span::styled(format!("    │ {raw}"), dim_style));
+                    live_lines.extend(wrap_line_styled(l, inner_width));
+                }
+            }
         }
 
         // Build compact grouped runs when `!self.expand_tools` (folds thinking + tools + intermediate token lines into 1 summary line per run)

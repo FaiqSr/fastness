@@ -1000,10 +1000,11 @@ impl AgentRuntime {
                     move |rdelta| {
                         let _ = tx_reason.send(AgentEvent::ReasoningDelta(rdelta.to_string()));
                     },
-                    move |name, args_len| {
+                    move |name, args_len, args_preview| {
                         let _ = tx_tool.send(AgentEvent::ToolCallGenerating {
                             name: name.to_string(),
                             args_len,
+                            args_preview: args_preview.to_string(),
                         });
                     },
                 );
