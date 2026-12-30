@@ -11,12 +11,13 @@ use crate::session::SessionStore;
 use crate::skills::{discover_skills, summarize_skills, SkillEntry};
 use crate::tools::browser::{dispatch as browser_dispatch, SharedBrowser};
 use crate::tools::core::{read_file, run_shell, write_file};
+use crate::tools::dev::{git_info, http_request, list_dir, memory_note, multi_edit, outline_file, run_checks};
 use crate::tools::fs_extra::{edit_file, search_files};
 use crate::tools::web::{web_fetch, web_search};
 use crate::tools::ToolRegistry;
 use crate::types::{
     AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, BgProcessSnapshot,
-    DiffFileEntry, Message, ProviderSummary, Role, ToolCardStatus, UiCommand, UsageStats,
+    DiffFileEntry, Message, ProviderSummary, Role, TodoItem, ToolCardStatus, UiCommand, UsageStats,
 };
 use crate::undo::UndoStack;
 use anyhow::Result;
@@ -47,6 +48,7 @@ pub struct AgentRuntime {
     pub last_prompt_tokens: Option<usize>,
     pub browser: Arc<SharedBrowser>,
     pub procs: ProcessManager,
+    pub todos: Vec<TodoItem>,
     pub tx: mpsc::UnboundedSender<AgentEvent>,
     pub rx: mpsc::UnboundedReceiver<UiCommand>,
 }
@@ -222,7 +224,7 @@ fn base64_encode_bytes(input: &[u8]) -> String {
     out
 }
 
-fn find_git_repo(cwd: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn find_git_repo(cwd: &std::path::Path) -> Option<PathBuf> {
     if cwd.ancestors().any(|p| p.join(".git").exists()) {
         return Some(cwd.to_path_buf());
     }
@@ -276,6 +278,7 @@ impl AgentRuntime {
             last_prompt_tokens: None,
             browser,
             procs: ProcessManager::new(),
+            todos: Vec::new(),
             tx,
             rx,
         }
@@ -1438,6 +1441,8 @@ impl AgentRuntime {
         if self.plan_mode {
             let blocked_by_plan = (name == "write_file" && !is_artifact_write)
                 || name == "edit_file"
+                || name == "multi_edit"
+                || name == "run_checks"
                 || name == "shell_bg"
                 || (name == "shell" && !is_readonly_shell);
             if blocked_by_plan {
@@ -1677,6 +1682,62 @@ impl AgentRuntime {
                     .await
                     .map(|s| (s, true))
             }
+            "outline_file" => outline_file(args, &self.cwd).map(|s| (s, true)),
+            "multi_edit" => {
+                if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+                    let mut seen = HashSet::new();
+                    for item in edits {
+                        if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
+                            let full = crate::tools::resolve_path(&self.cwd, p);
+                            if seen.insert(full.clone()) {
+                                self.undo.record(&full, "multi_edit");
+                            }
+                        }
+                    }
+                }
+                multi_edit(args, &self.cwd).map(|(msg, _)| (msg, true))
+            }
+            "list_dir" => list_dir(args, &self.cwd).map(|s| (s, true)),
+            "run_checks" => run_checks(args, &self.cwd).await,
+            "git_info" => git_info(args, &self.cwd).await.map(|s| (s, true)),
+            "http_request" => http_request(args).await,
+            "memory" => memory_note(args).map(|s| (s, true)),
+            "todo" => {
+                let items: Vec<TodoItem> = args
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|it| {
+                                let title = it.get("title").and_then(|v| v.as_str())?.to_string();
+                                let status = it
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("pending")
+                                    .to_string();
+                                Some(TodoItem { title, status })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.todos = items.clone();
+                let _ = self.tx.send(AgentEvent::TodosUpdated(items.clone()));
+                let done = items.iter().filter(|t| t.status == "done").count();
+                Ok((format!("Updated todo list ({done}/{} done).", items.len()), true))
+            }
+            "delegate_task" => {
+                let task = args
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if task.is_empty() {
+                    Ok(("Error: missing `task` string.".into(), false))
+                } else {
+                    self.run_subagent(&task).await.map(|s| (s, true))
+                }
+            }
             other => {
                 let mcp_ref = self.registry.entries.get(other).and_then(|e| e.mcp_ref.clone());
                 if let Some((srv, remote)) = mcp_ref {
@@ -1709,6 +1770,51 @@ impl AgentRuntime {
             }
             Err(e) => (ToolCardStatus::Error, format!("Error: {e}"), None),
         }
+    }
+
+    async fn run_subagent(&self, task: &str) -> Result<String> {
+        let sys = "You are a focused read-only sub-agent. Inspect workspace files using the provided tools and return a concise factual summary.";
+        let allowed_names = ["read_file", "search_files", "outline_file", "list_dir"];
+        let tools: Vec<_> = self
+            .registry
+            .entries
+            .values()
+            .filter(|e| allowed_names.contains(&e.schema.name.as_str()))
+            .map(|e| e.schema.clone())
+            .collect();
+        let mut msgs = vec![Message::user(task.to_string())];
+        for _ in 0..4 {
+            let res = self
+                .llm
+                .stream_chat(&self.cfg, sys, &msgs, &tools, |_| {}, |_| {}, |_, _, _| {})
+                .await?;
+            if res.tool_calls.is_empty() {
+                return Ok(if res.content.trim().is_empty() {
+                    "(sub-agent returned empty response)".into()
+                } else {
+                    res.content
+                });
+            }
+            msgs.push(Message::assistant(
+                res.content,
+                None,
+                Some(res.tool_calls.clone()),
+            ));
+            for tc in res.tool_calls {
+                let args: Value = serde_json::from_str(&tc.function.arguments)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                let out = match tc.function.name.as_str() {
+                    "read_file" => read_file(&args, &self.cwd).unwrap_or_else(|e| format!("Error: {e}")),
+                    "search_files" => search_files(&args, &self.cwd).unwrap_or_else(|e| format!("Error: {e}")),
+                    "outline_file" => outline_file(&args, &self.cwd).unwrap_or_else(|e| format!("Error: {e}")),
+                    "list_dir" => list_dir(&args, &self.cwd).unwrap_or_else(|e| format!("Error: {e}")),
+                    other => format!("Error: tool '{other}' is not available to read-only sub-agent"),
+                };
+                let (compact, _) = spill_or_truncate(&out, 3000, &self.session.id, &format!("sub_{}", tc.id));
+                msgs.push(Message::tool(tc.id, tc.function.name, compact));
+            }
+        }
+        Ok("(sub-agent reached 4-step limit; summarize what you need more specifically)".into())
     }
 
     async fn maybe_auto_compact(&mut self) {

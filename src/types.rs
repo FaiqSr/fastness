@@ -317,6 +317,12 @@ pub struct ProviderSummary {
     pub default_model: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub title: String,
+    pub status: String, // "pending" | "in_progress" | "done"
+}
+
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     TurnStarted,
@@ -357,6 +363,7 @@ pub enum AgentEvent {
         skills: Vec<SkillSummary>,
     },
     McpStatusUpdated(Vec<McpServerStatus>),
+    TodosUpdated(Vec<TodoItem>),
     ArtifactReady {
         path: String,
         title: String,

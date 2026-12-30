@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod core;
+pub mod dev;
 pub mod fs_extra;
 pub mod web;
 
@@ -309,6 +310,168 @@ impl ToolRegistry {
                 "ask user",
                 "lazy",
             ),
+            (
+                ToolSchema {
+                    name: "outline_file".into(),
+                    description: "List symbols/headings with 1-based line numbers in a file.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
+                        "required": ["path"]
+                    }),
+                },
+                "outline",
+                "lazy",
+            ),
+            (
+                ToolSchema {
+                    name: "multi_edit".into(),
+                    description: "Apply multiple edits (target or start_line/end_line) across one or more files.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "edits": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": { "type": "string" },
+                                        "target": { "type": "string" },
+                                        "replacement": { "type": "string" },
+                                        "start_line": { "type": "integer" },
+                                        "end_line": { "type": "integer" }
+                                    },
+                                    "required": ["path", "replacement"]
+                                }
+                            }
+                        },
+                        "required": ["edits"]
+                    }),
+                },
+                "batch",
+                "lazy",
+            ),
+            (
+                ToolSchema {
+                    name: "list_dir".into(),
+                    description: "List .gitignore-aware directory tree with bounded depth.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "max_depth": { "type": "integer" }
+                        }
+                    }),
+                },
+                "tree",
+                "lazy",
+            ),
+            (
+                ToolSchema {
+                    name: "run_checks".into(),
+                    description: "Run multiple non-interactive shell commands concurrently; returns compact PASS/FAIL summary.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "commands": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            }
+                        },
+                        "required": ["commands"]
+                    }),
+                },
+                "checks",
+                "lazy",
+            ),
+            (
+                ToolSchema {
+                    name: "git_info".into(),
+                    description: "Read-only git info: status, diff, diff_full, or log.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["status", "diff", "diff_full", "log"] }
+                        }
+                    }),
+                },
+                "git",
+                "lazy",
+            ),
+            (
+                ToolSchema {
+                    name: "http_request".into(),
+                    description: "Send HTTP request (GET/POST/PUT/DELETE) with optional headers and body.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "method": { "type": "string" },
+                            "url": { "type": "string" },
+                            "headers": { "type": "object" },
+                            "body": {}
+                        },
+                        "required": ["url"]
+                    }),
+                },
+                "http",
+                "lazy",
+            ),
+            (
+                ToolSchema {
+                    name: "todo".into(),
+                    description: "Update the session task checklist shown in the sidebar.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "items": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "title": { "type": "string" },
+                                        "status": { "type": "string", "enum": ["pending", "in_progress", "done"] }
+                                    },
+                                    "required": ["title", "status"]
+                                }
+                            }
+                        },
+                        "required": ["items"]
+                    }),
+                },
+                "tasks",
+                "lazy",
+            ),
+            (
+                ToolSchema {
+                    name: "memory".into(),
+                    description: "Persistent cross-session notes: save, get, list, or delete.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["save", "get", "list", "delete"] },
+                            "key": { "type": "string" },
+                            "value": { "type": "string" }
+                        }
+                    }),
+                },
+                "notes",
+                "lazy",
+            ),
+            (
+                ToolSchema {
+                    name: "delegate_task".into(),
+                    description: "Run an isolated read-only sub-agent task and return its concise summary.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "task": { "type": "string" }
+                        },
+                        "required": ["task"]
+                    }),
+                },
+                "agent",
+                "lazy",
+            ),
         ];
 
         for (schema, hint, group) in lazy_list {
@@ -592,7 +755,7 @@ impl ToolRegistry {
     }
 
     pub fn requires_approval(name: &str) -> bool {
-        matches!(name, "shell" | "shell_bg" | "write_file" | "edit_file")
+        matches!(name, "shell" | "shell_bg" | "write_file" | "edit_file" | "multi_edit" | "run_checks")
     }
 
     pub fn build_diff_preview(name: &str, args: &Value, cwd: &Path) -> Option<String> {

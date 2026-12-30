@@ -4,7 +4,7 @@ pub mod theme;
 use crate::config::Config;
 use crate::session::{SessionInfo, SessionStore};
 use crate::tools::fs_extra::list_workspace_files;
-use crate::types::{
+use crate::types::{TodoItem,
     AgentEvent, ApprovalDecision, ApprovalRequest, AskUserRequest, BgProcessSnapshot,
     DiffFileEntry, McpServerStatus, Message, ProviderSummary, Role, SkillSummary, TokenBreakdown,
     ToolCard, ToolCardStatus, ToolListItem, UiCommand, UsageStats,
@@ -347,6 +347,7 @@ pub struct App {
     tools: Vec<ToolListItem>,
     skills: Vec<SkillSummary>,
     mcp_statuses: Vec<McpServerStatus>,
+    todos: Vec<TodoItem>,
 
     // Overlays
     approval: Option<ApprovalRequest>,
@@ -470,6 +471,7 @@ impl App {
             tools: Vec::new(),
             skills: Vec::new(),
             mcp_statuses: Vec::new(),
+            todos: Vec::new(),
             approval: None,
             ask_user: None,
             setup,
@@ -930,6 +932,9 @@ impl App {
             }
             AgentEvent::McpStatusUpdated(statuses) => {
                 self.mcp_statuses = statuses;
+            }
+            AgentEvent::TodosUpdated(list) => {
+                self.todos = list;
             }
             AgentEvent::ArtifactReady { path, title } => {
                 if !self.artifacts.iter().any(|(_, p)| p == &path) {
@@ -3846,15 +3851,57 @@ impl App {
     }
 
     fn render_inspector(&self, f: &mut Frame, area: Rect) {
+        let todo_h = if self.todos.is_empty() {
+            0
+        } else {
+            (self.todos.len() as u16 + 2).min(8)
+        };
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(9),
                 Constraint::Length(5),
+                Constraint::Length(todo_h),
                 Constraint::Min(6),
                 Constraint::Length(5),
             ])
             .split(area);
+
+        if todo_h > 0 {
+            let max_w = chunks[2].width.saturating_sub(6) as usize;
+            let todo_lines: Vec<Line> = self
+                .todos
+                .iter()
+                .map(|t| {
+                    let (icon, st) = match t.status.as_str() {
+                        "done" => ("✓", Style::default().fg(Theme::OK)),
+                        "in_progress" => ("▸", Theme::accent_bold()),
+                        _ => ("○", Theme::muted()),
+                    };
+                    let title: String = if t.title.chars().count() > max_w {
+                        let mut s: String = t.title.chars().take(max_w.saturating_sub(1)).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        t.title.clone()
+                    };
+                    Line::from(vec![
+                        Span::styled(format!(" {icon} "), st),
+                        Span::styled(title, st),
+                    ])
+                })
+                .collect();
+            let done = self.todos.iter().filter(|t| t.status == "done").count();
+            f.render_widget(
+                Paragraph::new(todo_lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Theme::border())
+                        .title(format!(" Tasks ({done}/{}) ", self.todos.len())),
+                ),
+                chunks[2],
+            );
+        }
 
         // 1. Context Budget
         let bd = &self.breakdown;
@@ -3904,7 +3951,7 @@ impl App {
         );
 
         // 3. Tools & Skills
-        let max_tool_w = chunks[2].width.saturating_sub(6) as usize;
+        let max_tool_w = chunks[3].width.saturating_sub(6) as usize;
         let clip_name = |name: &str| -> String {
             if name.chars().count() > max_tool_w {
                 let mut s: String = name.chars().take(max_tool_w.saturating_sub(1)).collect();
@@ -3943,7 +3990,7 @@ impl App {
                     .border_style(Theme::border())
                     .title(" Tools (Active/Lazy) "),
             ),
-            chunks[2],
+            chunks[3],
         );
 
         // 4. MCP Servers
@@ -3974,7 +4021,7 @@ impl App {
                     .border_style(Theme::border())
                     .title(" MCP Servers "),
             ),
-            chunks[3],
+            chunks[4],
         );
     }
 
