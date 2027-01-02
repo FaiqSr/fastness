@@ -377,6 +377,10 @@ pub enum AgentEvent {
     TurnFinished,
     AutoModeChanged(bool),
     PlanModeChanged(bool),
+    ModeChanged {
+        name: String,
+        color: Option<String>,
+    },
     ModelChanged {
         model: String,
         profile: Option<String>,

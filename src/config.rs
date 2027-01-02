@@ -60,6 +60,22 @@ pub struct McpServerConfig {
     pub headers: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ModeConfig {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub preload_tools: Vec<String>,
+    #[serde(default)]
+    pub block_tools: Vec<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_base_url")]
@@ -109,6 +125,8 @@ pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    #[serde(default)]
+    pub modes: BTreeMap<String, ModeConfig>,
 }
 
 fn default_base_url() -> String {
@@ -165,6 +183,7 @@ impl Default for Config {
             profiles: BTreeMap::new(),
             providers: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
+            modes: BTreeMap::new(),
         }
     }
 }
@@ -316,6 +335,17 @@ impl Config {
         Ok(())
     }
 
+    pub fn reload_modes_from_path(path: &Path) -> Result<BTreeMap<String, ModeConfig>> {
+        if !path.exists() {
+            return Ok(BTreeMap::new());
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed reading config at {}", path.display()))?;
+        let parsed: Config = toml::from_str(&raw)
+            .with_context(|| format!("failed parsing TOML config at {}", path.display()))?;
+        Ok(parsed.modes)
+    }
+
     pub fn needs_setup(&self) -> bool {
         // Allow localhost / ollama / lm-studio without an API key
         let is_local = self.base_url.contains("localhost") || self.base_url.contains("127.0.0.1");
@@ -356,5 +386,29 @@ headers = { Authorization = "Bearer test" }
             cfg.mcp_servers["remote"].url.as_deref(),
             Some("http://localhost:8080/mcp")
         );
+    }
+
+    #[test]
+    fn parse_config_with_modes() {
+        let raw = r#"
+[modes.review]
+description = "Strict read-only code reviewer"
+prompt = "Review diffs for bugs and security issues."
+read_only = true
+preload_tools = ["git_info", "search_files"]
+block_tools = ["write_file", "edit_file"]
+color = "warn"
+"#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.modes.len(), 1);
+        let m = &cfg.modes["review"];
+        assert_eq!(m.description, "Strict read-only code reviewer");
+        assert!(m.read_only);
+        assert_eq!(m.preload_tools, vec!["git_info", "search_files"]);
+        assert_eq!(m.block_tools, vec!["write_file", "edit_file"]);
+        assert_eq!(m.color.as_deref(), Some("warn"));
+
+        let roundtrip: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(roundtrip.modes["review"].description, m.description);
     }
 }

@@ -13,9 +13,9 @@ use crate::ui::markdown::render_markdown;
 use crate::ui::theme::Theme;
 use anyhow::Result;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -173,38 +173,57 @@ enum ChatItem {
     Error(String),
 }
 
-const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
-    ("/help", "Show all commands & shortcuts", false),
-    ("/tools", "List active & lazy tools", false),
-    ("/load", "Load lazy tool(s) or skill(s)", true),
-    ("/unload", "Unload lazy tool(s) or `all`", true),
-    ("/skills", "List discovered skills", false),
-    ("/use", "Load a skill into context", true),
-    ("/plan", "Create a plan in temp (keeps repo clean)", true),
-    ("/open", "Open file in full-screen viewer (e.g. /open path)", true),
-    ("/artifact", "Review artifacts (Open / Accept / Decline)", false),
-    ("/diff", "Full-screen git diff viewer (0 LLM tokens)", false),
-    ("/status", "Show git status --short (0 LLM tokens)", false),
-    ("/copy", "Copy last AI reply (or `/copy code`)", false),
-    ("/ps", "Background processes & live logs", false),
-    ("/image", "Attach & send image (or use @file.png)", true),
-    ("/queue", "Manage queued prompts (steer / delete)", false),
-    ("/find", "Search & jump in chat history", true),
-    ("/undo", "Rewind last chat turn & revert its file edits", false),
-    ("/compact", "Summarize history & unload lazy tools", false),
-    ("/auto", "Toggle ASK / AUTO mode", false),
-    ("/model", "Pick model (auto-fetch /models) or pass name", false),
-    ("/provider", "Choose/add provider & fetch /models", false),
-    ("/profile", "Switch named config profile", true),
-    ("/settings", "Model settings (effort, temp, top_p, max_tokens)", false),
-    ("/mcp", "Show MCP server statuses", false),
-    ("/sessions", "Pick a previous session to resume", false),
-    ("/resume", "Resume latest session (or pass ID)", false),
-    ("/inspector", "Toggle right Inspector panel", false),
-    ("/think", "Expand / collapse reasoning blocks", false),
-    ("/new", "Start a fresh session", false),
-    ("/clear", "Clear chat & start a fresh session", false),
-    ("/quit", "Exit fastness", false),
+fn mode_badge_color(name: &str, color: Option<&str>) -> Color {
+    match color.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("accent") | Some("blue") => Theme::ACCENT,
+        Some("reasoning") | Some("purple") | Some("magenta") => Theme::REASONING,
+        Some("ok") | Some("green") => Theme::OK,
+        Some("warn") | Some("yellow") | Some("amber") => Theme::WARN,
+        Some("danger") | Some("err") | Some("red") => Theme::DANGER,
+        Some("cyan") | Some("teal") => Color::Cyan,
+        _ => match name {
+            "plan" => Theme::REASONING,
+            "build" => Theme::ACCENT,
+            _ => Theme::OK,
+        },
+    }
+}
+
+// (command, arg_hint, description)
+// If arg_hint is non-empty, pressing Tab inserts a trailing space; pressing Enter inserts space when required (`<...>`).
+const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
+    ("/help", "", "Show all commands & shortcuts"),
+    ("/tools", "", "List active & lazy tools"),
+    ("/load", "<names>", "Load lazy tool(s) or skill(s)"),
+    ("/unload", "<names|all>", "Unload lazy tool(s) or `all`"),
+    ("/skills", "", "List discovered skills"),
+    ("/use", "<skill>", "Load a skill into context"),
+    ("/agents", "<new|delete|reload|name>", "List/switch modes or chat to create one"),
+    ("/plan", "<task>", "Create a plan in temp (keeps repo clean)"),
+    ("/open", "<path>", "Open file in full-screen viewer"),
+    ("/artifact", "", "Review artifacts (Open / Accept / Decline)"),
+    ("/diff", "", "Full-screen git diff viewer (0 LLM tokens)"),
+    ("/status", "", "Show git status --short (0 LLM tokens)"),
+    ("/copy", "[code]", "Copy last AI reply (or code block)"),
+    ("/ps", "", "Background processes & live logs"),
+    ("/image", "<path> [q]", "Attach & send image (or use @file.png)"),
+    ("/queue", "", "Manage queued prompts (steer / delete)"),
+    ("/find", "<text>", "Search & jump in chat history"),
+    ("/undo", "", "Rewind last chat turn & revert its file edits"),
+    ("/compact", "", "Summarize history & unload lazy tools"),
+    ("/auto", "", "Toggle ASK / AUTO mode"),
+    ("/model", "[name]", "Pick model (auto-fetch /models) or pass name"),
+    ("/provider", "", "Choose/add provider & fetch /models"),
+    ("/profile", "<name>", "Switch named config profile"),
+    ("/settings", "", "Model settings (effort, temp, top_p, max_tokens)"),
+    ("/mcp", "", "Show MCP server statuses"),
+    ("/sessions", "", "Pick a previous session to resume"),
+    ("/resume", "[id|latest]", "Resume latest session (or pass ID)"),
+    ("/inspector", "", "Toggle right Inspector panel"),
+    ("/think", "", "Expand / collapse reasoning blocks"),
+    ("/new", "", "Start a fresh session"),
+    ("/clear", "", "Clear chat & start a fresh session"),
+    ("/quit", "", "Exit fastness"),
 ];
 
 struct SetupState {
@@ -295,6 +314,9 @@ pub struct App {
     pub session_title: Option<String>,
     pub auto_mode: bool,
     pub plan_mode: bool,
+    pub active_mode_name: String,
+    pub active_mode_color: Option<String>,
+    pub custom_modes: Vec<(String, String, bool)>,
     pub show_inspector: bool,
     pub expand_thinking: bool,
     pub expand_tools: bool,
@@ -428,6 +450,13 @@ impl App {
             session_title: None,
             auto_mode,
             plan_mode: false,
+            active_mode_name: "build".to_string(),
+            active_mode_color: None,
+            custom_modes: cfg
+                .modes
+                .iter()
+                .map(|(n, m)| (n.clone(), m.description.clone(), m.read_only))
+                .collect(),
             show_inspector: true,
             expand_thinking: false,
             expand_tools: false,
@@ -505,7 +534,12 @@ impl App {
     pub async fn run(&mut self) -> Result<()> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
         let _ = execute!(
             stdout,
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
@@ -520,6 +554,7 @@ impl App {
             let _ = execute!(
                 io::stdout(),
                 PopKeyboardEnhancementFlags,
+                DisableBracketedPaste,
                 DisableMouseCapture,
                 LeaveAlternateScreen
             );
@@ -567,6 +602,10 @@ impl App {
                     match evt {
                         Event::Key(key) => {
                             self.handle_key(key);
+                            needs_redraw = true;
+                        }
+                        Event::Paste(text) => {
+                            self.handle_paste(&text);
                             needs_redraw = true;
                         }
                         Event::Mouse(mouse) => match mouse.kind {
@@ -808,6 +847,7 @@ impl App {
         let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
         execute!(
             terminal.backend_mut(),
+            DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen
         )?;
@@ -981,7 +1021,10 @@ impl App {
                     if next.starts_with('/') {
                         if let Some((cmd_part, _)) = next.split_once(' ') {
                             let maybe_skill = cmd_part.trim_start_matches('/');
-                            if cmd_part == "/plan" || self.skills.iter().any(|s| s.name == maybe_skill) {
+                            if cmd_part == "/plan"
+                                || (cmd_part == "/agents" && next.split_whitespace().nth(1) == Some("new"))
+                                || self.skills.iter().any(|s| s.name == maybe_skill)
+                            {
                                 self.items.push(ChatItem::User(next.clone()));
                             }
                         }
@@ -997,6 +1040,14 @@ impl App {
             }
             AgentEvent::PlanModeChanged(v) => {
                 self.plan_mode = v;
+                if self.active_mode_name == "build" || self.active_mode_name == "plan" {
+                    self.active_mode_name = if v { "plan" } else { "build" }.to_string();
+                    self.active_mode_color = None;
+                }
+            }
+            AgentEvent::ModeChanged { name, color } => {
+                self.active_mode_name = name;
+                self.active_mode_color = color;
             }
             AgentEvent::ModelChanged {
                 model,
@@ -1211,25 +1262,20 @@ impl App {
         }
 
         // Paste image (or text) from clipboard via Ctrl+V
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('v') {
-            match paste_image_from_clipboard() {
-                Some((mime, bytes)) => {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        {
+            let imgs = paste_images_from_clipboard();
+            if !imgs.is_empty() {
+                for (name, mime, bytes) in imgs {
                     let kb = (bytes.len() + 1023) / 1024;
                     let b64 = base64_encode(&bytes);
                     let url = format!("data:{mime};base64,{b64}");
-                    let idx = self.pending_images.len() + 1;
-                    let label = format!("pasted-{idx} ({kb} KB)");
-                    self.pending_images.push((label.clone(), url));
-                    self.items.push(ChatItem::Notice(format!(
-                        "Pasted image: {label} — press Enter to send."
-                    )));
+                    let label = format!("{name} ({kb} KB)");
+                    self.pending_images.push((label, url));
                 }
-                None => {
-                    if let Some(text) = paste_text_from_clipboard() {
-                        self.input.insert_str(self.cursor_pos, &text);
-                        self.cursor_pos += text.len();
-                    }
-                }
+            } else if let Some(text) = paste_text_from_clipboard() {
+                self.handle_paste(&text);
             }
             return;
         }
@@ -1445,8 +1491,8 @@ impl App {
                     return;
                 }
                 KeyCode::Tab => {
-                    if let Some((cmd, _, takes_arg)) = slash_matches.get(self.slash_idx) {
-                        self.input = if *takes_arg {
+                    if let Some((cmd, arg_hint, _)) = slash_matches.get(self.slash_idx) {
+                        self.input = if !arg_hint.is_empty() {
                             format!("{cmd} ")
                         } else {
                             cmd.clone()
@@ -1457,8 +1503,9 @@ impl App {
                     return;
                 }
                 KeyCode::Enter if !key.modifiers.contains(KeyModifiers::ALT) => {
-                    if let Some((cmd, _, takes_arg)) = slash_matches.get(self.slash_idx) {
-                        if *takes_arg {
+                    if let Some((cmd, arg_hint, _)) = slash_matches.get(self.slash_idx) {
+                        let required_arg = arg_hint.starts_with('<');
+                        if required_arg {
                             self.input = format!("{cmd} ");
                             self.cursor_pos = self.input.len();
                             self.slash_idx = 0;
@@ -1484,7 +1531,14 @@ impl App {
                     self.clear_selection();
                 } else if self.busy {
                     let _ = self.cmd_tx.send(UiCommand::CancelTurn);
+                } else if !self.pending_images.is_empty() {
+                    self.pending_images.clear();
                 }
+            }
+            KeyCode::Char('x')
+                if key.modifiers.contains(KeyModifiers::ALT) && !self.pending_images.is_empty() =>
+            {
+                self.pending_images.pop();
             }
             KeyCode::Tab => {
                 if let Some(prefix) = self.current_at_mention_prefix() {
@@ -1626,6 +1680,56 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        if self.setup.is_some()
+            || self.settings_modal.is_some()
+            || self.provider_modal.is_some()
+            || self.diff_viewer.is_some()
+            || self.ps_modal.is_some()
+            || self.mcp_modal.is_some()
+            || self.approval.is_some()
+            || self.ask_user.is_some()
+            || self.sessions_picker.is_some()
+            || self.queue_modal.is_some()
+            || self.artifact_viewer.is_some()
+            || self.artifact_modal.is_some()
+        {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.is_empty() {
+            return;
+        }
+        // If user dragged/pasted purely image file path(s) or file:// URI(s), attach them directly
+        // into pending_images instead of pasting raw path text into the input box.
+        if let Some(img_paths) = extract_pasted_image_paths(&normalized) {
+            for p in img_paths {
+                if let Some(mime) = image_mime_for_path(&p) {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        if !bytes.is_empty() && bytes.len() <= 10 * 1024 * 1024 {
+                            let kb = (bytes.len() + 1023) / 1024;
+                            let b64 = base64_encode(&bytes);
+                            let url = format!("data:{mime};base64,{b64}");
+                            let name = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("image")
+                                .to_string();
+                            self.pending_images.push((format!("{name} ({kb} KB)"), url));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let pos = self.cursor_pos.min(self.input.len());
+        self.input.insert_str(pos, &normalized);
+        self.cursor_pos = pos + normalized.len();
+        self.slash_dismissed = false;
+        self.slash_idx = 0;
+        self.completions.clear();
     }
 
     fn handle_setup_key(&mut self, key: KeyEvent) {
@@ -2855,7 +2959,10 @@ impl App {
             // Show `/plan ...` and `/<skill> ...` in chat as user bubbles
             if let Some((cmd_part, _rest)) = trimmed.split_once(' ') {
                 let maybe_skill = cmd_part.trim_start_matches('/');
-                if cmd_part == "/plan" || self.skills.iter().any(|s| s.name == maybe_skill) {
+                if cmd_part == "/plan"
+                    || (cmd_part == "/agents" && trimmed.split_whitespace().nth(1) == Some("new"))
+                    || self.skills.iter().any(|s| s.name == maybe_skill)
+                {
                     self.items.push(ChatItem::User(trimmed.clone()));
                 }
             }
@@ -2914,6 +3021,11 @@ impl App {
             0
         };
 
+        let images_height = if self.pending_images.is_empty() {
+            0u16
+        } else {
+            1u16
+        };
         let input_height = self.input_box_height(area);
         let outer = Layout::default()
             .direction(Direction::Vertical)
@@ -2921,6 +3033,7 @@ impl App {
                 Constraint::Length(1),
                 Constraint::Min(6),
                 Constraint::Length(approval_height),
+                Constraint::Length(images_height),
                 Constraint::Length(input_height),
             ])
             .split(area);
@@ -2947,15 +3060,19 @@ impl App {
             self.render_ask_user_panel(f, outer[2]);
         }
 
-        self.render_input(f, outer[3]);
+        if images_height > 0 {
+            self.render_pending_images(f, outer[3]);
+        }
+
+        self.render_input(f, outer[4]);
 
         // Autocomplete / live /use <skill> / live slash popup
         if !self.completions.is_empty() {
-            self.render_completions(f, outer[3]);
+            self.render_completions(f, outer[4]);
         } else if !self.filtered_skill_commands().is_empty() {
-            self.render_skill_menu(f, outer[3]);
+            self.render_skill_menu(f, outer[4]);
         } else if !self.filtered_slash_commands().is_empty() {
-            self.render_slash_menu(f, outer[3]);
+            self.render_slash_menu(f, outer[4]);
         }
 
         // Other modals
@@ -2989,11 +3106,15 @@ impl App {
         } else {
             Span::styled(" ASK ", Style::default().fg(Color::Black).bg(Theme::OK).add_modifier(Modifier::BOLD))
         };
-        let phase_badge = if self.plan_mode {
-            Span::styled(" PLAN ", Style::default().fg(Color::Black).bg(Theme::REASONING).add_modifier(Modifier::BOLD))
-        } else {
-            Span::styled(" BUILD ", Style::default().fg(Color::Black).bg(Theme::ACCENT).add_modifier(Modifier::BOLD))
-        };
+        let badge_bg = mode_badge_color(&self.active_mode_name, self.active_mode_color.as_deref());
+        let badge_text = format!(" {} ", self.active_mode_name.to_uppercase());
+        let phase_badge = Span::styled(
+            badge_text.clone(),
+            Style::default()
+                .fg(Color::Black)
+                .bg(badge_bg)
+                .add_modifier(Modifier::BOLD),
+        );
         let model_label = match &self.profile {
             Some(p) => format!("{p} ({})", self.model),
             None => self.model.clone(),
@@ -3039,7 +3160,7 @@ impl App {
         let prefix_str = format!(
             " fastness │ {model_label} │ {} {} │ init: ~{init_tok} tok │ ctx: {}/{}k{cost_str} │ #{session_label} │",
             if self.auto_mode { " AUTO " } else { " ASK " },
-            if self.plan_mode { " PLAN " } else { " BUILD " },
+            badge_text,
             format_k(total_tok),
             self.max_context_tokens / 1000,
         );
@@ -3213,22 +3334,7 @@ impl App {
                             ToolCardStatus::Error => ("✗", "error", Theme::DANGER),
                             ToolCardStatus::Denied => ("⊘", "denied", Theme::WARN),
                         };
-                        let tool_label = match card.name.as_str() {
-                            "shell" => "Shell",
-                            "read_file" => "Read",
-                            "write_file" => "Write",
-                            "edit_file" => "Edit",
-                            "search_files" => "Search",
-                            "web_search" => "Web Search",
-                            "web_fetch" => "Web Fetch",
-                            "load_tools" => "Load",
-                            "browser_open" => "Browser Open",
-                            "browser_click" => "Browser Click",
-                            "browser_type" => "Browser Type",
-                            "browser_eval" => "Browser Eval",
-                            "ask_user" => "Question",
-                            other => other,
-                        };
+                        let tool_label = tool_display_label(&card.name);
                         let elapsed = if card.elapsed_ms >= 1000 {
                             format!(" · {:.2}s", card.elapsed_ms as f64 / 1000.0)
                         } else if card.elapsed_ms > 0 {
@@ -3571,50 +3677,117 @@ impl App {
         if let Some((tname, bytes, preview)) = &self.generating_tool {
             let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let spin = spinner[self.spinner_tick % spinner.len()];
+            let tool_label = tool_display_label(tname);
             let size_label = if *bytes >= 1000 {
-                format!("{:.1}k bytes", *bytes as f64 / 1000.0)
+                format!("{:.1}kB", *bytes as f64 / 1000.0)
             } else {
-                format!("{bytes} bytes")
+                format!("{bytes}B")
             };
-            let hint = if self.expand_tools {
-                ""
+            let (header_arg, body_preview) = format_partial_tool_preview(tname, preview);
+
+            if !self.expand_tools {
+                let arg_short: String = header_arg
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(52)
+                    .collect();
+                let mut spans = vec![
+                    Span::styled("  ▸ ", Theme::muted()),
+                    Span::styled(
+                        format!("{spin} {tool_label}"),
+                        Style::default()
+                            .fg(Theme::WARN)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if !arg_short.is_empty() {
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled(arg_short, Theme::text()));
+                }
+                spans.push(Span::styled(
+                    format!(" [streaming · {size_label}]"),
+                    Theme::muted(),
+                ));
+                live_lines.push(Line::from(spans));
             } else {
-                " — Ctrl+O to preview"
-            };
-            live_lines.push(Line::from(vec![
-                Span::styled(format!("  {spin} "), Theme::warn_bold()),
-                Span::styled(
-                    format!("generating tool call: {tname}"),
-                    Style::default()
-                        .fg(Theme::WARN)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!(" ({size_label}){hint}"), Theme::muted()),
-            ]));
-            if self.expand_tools && !preview.is_empty() {
-                let unescaped = preview
-                    .replace("\\r\\n", "\n")
-                    .replace("\\n", "\n")
-                    .replace("\\t", "  ")
-                    .replace("\\\"", "\"");
-                let tail_lines: Vec<&str> = unescaped.lines().collect();
-                let start = tail_lines.len().saturating_sub(12);
-                let dim_style = Style::default().fg(Color::Rgb(115, 125, 145));
-                let max_body = inner_width.saturating_sub(6).max(1);
-                for raw in &tail_lines[start..] {
-                    let clean = sanitize_for_tui(raw);
-                    for (wi, wl) in wrap_line_styled(Line::from(Span::styled(clean, dim_style)), max_body)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let mut spans = vec![Span::styled(
-                            if wi == 0 { "    │ " } else { "    │ " },
-                            dim_style,
-                        )];
-                        spans.extend(wl.spans);
-                        live_lines.push(Line::from(spans));
+                let box_w = inner_width.saturating_sub(4).max(28);
+                let content_w = box_w.saturating_sub(4);
+                let bstyle = Style::default().fg(Theme::BORDER).bg(Theme::BG_CARD);
+
+                let icon_part = format!(" {spin} {tool_label} ");
+                let meta_part = format!("[streaming · {size_label}] ");
+                let title_w = icon_part.chars().count() + meta_part.chars().count();
+                let fill = box_w.saturating_sub(2 + title_w + 1);
+                live_lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("╭─", bstyle),
+                    Span::styled(
+                        icon_part,
+                        Style::default()
+                            .fg(Theme::WARN)
+                            .bg(Theme::BG_CARD)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        meta_part,
+                        Style::default().fg(Theme::TEXT_MUTED).bg(Theme::BG_CARD),
+                    ),
+                    Span::styled(format!("{}╮", "─".repeat(fill)), bstyle),
+                ]));
+
+                let push_box_row = |target: &mut Vec<Line<'static>>, text: &str, style: Style| {
+                    let (clipped, col_w) = clip_to_col_width(&sanitize_for_tui(text), content_w);
+                    let pad = content_w.saturating_sub(col_w);
+                    let row_style = if style.bg.is_none() {
+                        style.bg(Theme::BG_CARD)
+                    } else {
+                        style
+                    };
+                    let pad_style = Style::default().bg(row_style.bg.unwrap_or(Theme::BG_CARD));
+                    target.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled("│ ", bstyle),
+                        Span::styled(clipped, row_style),
+                        Span::styled(" ".repeat(pad), pad_style),
+                        Span::styled(" │", bstyle),
+                    ]));
+                };
+
+                if !header_arg.is_empty() {
+                    push_box_row(
+                        &mut live_lines,
+                        &header_arg,
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                }
+                if let Some(body) = body_preview.as_deref().filter(|b| !b.is_empty()) {
+                    if !header_arg.is_empty() {
+                        live_lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(
+                                format!("├{}┤", "─".repeat(box_w.saturating_sub(2))),
+                                bstyle,
+                            ),
+                        ]));
+                    }
+                    let tail_lines: Vec<&str> = body.lines().collect();
+                    let start = tail_lines.len().saturating_sub(12);
+                    let dim_style = Style::default().fg(Color::Rgb(145, 155, 175));
+                    for raw in &tail_lines[start..] {
+                        push_box_row(&mut live_lines, raw, dim_style);
                     }
                 }
+                live_lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+                        bstyle,
+                    ),
+                ]));
             }
         }
 
@@ -4033,6 +4206,32 @@ impl App {
         desired.min(max_h)
     }
 
+    fn render_pending_images(&self, f: &mut Frame, area: Rect) {
+        let mut spans = vec![Span::styled(
+            format!(" Attached ({}): ", self.pending_images.len()),
+            Style::default()
+                .fg(Theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )];
+        for (i, (label, _)) in self.pending_images.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled(
+                format!("[{}] {label}", i + 1),
+                Style::default()
+                    .fg(Theme::TEXT)
+                    .bg(Color::Rgb(42, 48, 62)),
+            ));
+        }
+        spans.push(Span::styled(
+            "  · Alt+X remove last · Esc clear",
+            Theme::muted(),
+        ));
+        let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(24, 28, 36)));
+        f.render_widget(p, area);
+    }
+
     fn render_input(&self, f: &mut Frame, area: Rect) {
         let border_style = if self.busy {
             Theme::border()
@@ -4089,15 +4288,92 @@ impl App {
         f.render_widget(p, area);
     }
 
-    fn filtered_slash_commands(&self) -> Vec<(String, String, bool)> {
-        if self.slash_dismissed || !self.input.starts_with('/') || self.input.contains(' ') {
+    /// Returns `(insert_text, arg_hint, description)` tuples for the live `/` popup.
+    fn filtered_slash_commands(&self) -> Vec<(String, String, String)> {
+        if self.slash_dismissed || !self.input.starts_with('/') {
             return vec![];
         }
+
+        // Subcommand / argument completion once the user types a space (e.g. `/agents `)
+        if let Some((cmd_raw, rest)) = self.input.split_once(' ') {
+            let cmd = cmd_raw.to_lowercase();
+            let arg_q = rest.trim_start().to_lowercase();
+            // Stop showing suggestions once a second argument is started (except `/agents new` etc.)
+            if arg_q.contains(' ') {
+                return vec![];
+            }
+            let mut sub_out: Vec<(String, String, String)> = Vec::new();
+            match cmd.as_str() {
+                "/agents" => {
+                    let mut candidates: Vec<(String, String, String)> = vec![
+                        ("/agents list".into(), "".into(), "List all available modes".into()),
+                        ("/agents new".into(), "[desc]".into(), "Chat with harness to create a new mode".into()),
+                        ("/agents delete".into(), "<name>".into(), "Delete a custom mode".into()),
+                        ("/agents reload".into(), "".into(), "Reload modes from config.toml".into()),
+                        ("/agents build".into(), "".into(), "[rw] Default build & edit mode".into()),
+                        ("/agents plan".into(), "".into(), "[ro] Read-only planning mode".into()),
+                    ];
+                    for (name, desc, ro) in &self.custom_modes {
+                        let access = if *ro { "[ro]" } else { "[rw]" };
+                        let d = if desc.trim().is_empty() {
+                            format!("{access} Custom mode")
+                        } else {
+                            format!("{access} {}", desc.trim())
+                        };
+                        candidates.push((format!("/agents {name}"), "".into(), d));
+                    }
+                    for (ins, hint, desc) in candidates {
+                        let sub_tok = ins.split_whitespace().nth(1).unwrap_or("").to_lowercase();
+                        if arg_q.is_empty() || sub_tok.contains(&arg_q) {
+                            sub_out.push((ins, hint, desc));
+                        }
+                    }
+                }
+                "/unload" => {
+                    if arg_q.is_empty() || "all".contains(&arg_q) {
+                        sub_out.push(("/unload all".into(), "".into(), "Unload all lazy tools".into()));
+                    }
+                    for t in &self.tools {
+                        if t.active && t.group != "core" && (arg_q.is_empty() || t.name.to_lowercase().contains(&arg_q)) {
+                            sub_out.push((format!("/unload {}", t.name), "".into(), t.hint.clone()));
+                        }
+                    }
+                }
+                "/load" => {
+                    for t in &self.tools {
+                        if !t.active && (arg_q.is_empty() || t.name.to_lowercase().contains(&arg_q)) {
+                            sub_out.push((format!("/load {}", t.name), "".into(), t.hint.clone()));
+                        }
+                    }
+                }
+                "/use" => {
+                    for sk in &self.skills {
+                        if arg_q.is_empty() || sk.name.to_lowercase().contains(&arg_q) {
+                            let label = if sk.loaded { "Skill (active)" } else { "Skill (load into context)" };
+                            sub_out.push((format!("/use {}", sk.name), "".into(), label.into()));
+                        }
+                    }
+                }
+                "/copy" => {
+                    if arg_q.is_empty() || "code".contains(&arg_q) {
+                        sub_out.push(("/copy code".into(), "".into(), "Copy last fenced code block".into()));
+                    }
+                }
+                "/resume" => {
+                    if arg_q.is_empty() || "latest".contains(&arg_q) {
+                        sub_out.push(("/resume latest".into(), "".into(), "Resume most recent session".into()));
+                    }
+                }
+                _ => {}
+            }
+            return sub_out;
+        }
+
         let q = self.input.to_lowercase();
-        let mut out: Vec<(String, String, bool)> = SLASH_COMMANDS
+        let mut out: Vec<(String, String, String)> = SLASH_COMMANDS
             .iter()
             .filter(|(cmd, _, _)| cmd.starts_with(&q))
-            .map(|(cmd, desc, takes_arg)| ((*cmd).to_string(), (*desc).to_string(), *takes_arg))
+            .map(|(cmd, arg_hint, desc)| ((*cmd).to_string(), (*arg_hint).to_string(), (*desc).to_string()))
             .collect();
 
         // Also expose installed skills directly as /<skill-name> when typing a prefix
@@ -4113,7 +4389,7 @@ impl App {
                     } else {
                         "Skill (load on demand)".to_string()
                     };
-                    out.push((slash_name, label, false));
+                    out.push((slash_name, String::new(), label));
                 }
             }
         }
@@ -4123,7 +4399,7 @@ impl App {
     fn render_slash_menu(&self, f: &mut Frame, input_area: Rect) {
         let matches = self.filtered_slash_commands();
         let h = (matches.len() as u16 + 2).min(input_area.y.saturating_sub(1).max(3));
-        let max_w = input_area.width.saturating_sub(4).min(64);
+        let max_w = input_area.width.saturating_sub(4).min(88);
         let rect = Rect {
             x: input_area.x + 2,
             y: input_area.y.saturating_sub(h),
@@ -4134,14 +4410,30 @@ impl App {
 
         let selected = self.slash_idx.min(matches.len().saturating_sub(1));
         let scroll_start = selected.saturating_sub((h.saturating_sub(3)) as usize);
+        let col_w = matches
+            .iter()
+            .map(|(cmd, arg_hint, _)| {
+                if arg_hint.is_empty() {
+                    cmd.chars().count()
+                } else {
+                    cmd.chars().count() + 1 + arg_hint.chars().count()
+                }
+            })
+            .max()
+            .unwrap_or(18)
+            .clamp(18, 36);
         let items: Vec<ListItem> = matches
             .iter()
             .enumerate()
             .skip(scroll_start)
-            .map(|(i, (cmd, desc, takes_arg))| {
+            .map(|(i, (cmd, arg_hint, desc))| {
                 let is_sel = i == selected;
-                let suffix = if *takes_arg { " <arg>" } else { "" };
-                let label = format!(" {:<20} ", format!("{cmd}{suffix}"));
+                let full_cmd = if arg_hint.is_empty() {
+                    cmd.clone()
+                } else {
+                    format!("{cmd} {arg_hint}")
+                };
+                let label = format!(" {:<col_w$} ", full_cmd);
                 if is_sel {
                     ListItem::new(Line::from(vec![
                         Span::styled(
@@ -4164,10 +4456,17 @@ impl App {
                     } else {
                         Theme::accent_bold()
                     };
-                    ListItem::new(Line::from(vec![
-                        Span::styled(label, cmd_style),
-                        Span::styled(desc.clone(), Theme::muted()),
-                    ]))
+                    let pad = col_w.saturating_sub(full_cmd.chars().count());
+                    let mut spans = vec![Span::styled(format!(" {cmd}"), cmd_style)];
+                    if !arg_hint.is_empty() {
+                        spans.push(Span::styled(
+                            format!(" {arg_hint}"),
+                            Style::default().fg(Theme::WARN),
+                        ));
+                    }
+                    spans.push(Span::raw(" ".repeat(pad + 1)));
+                    spans.push(Span::styled(desc.clone(), Theme::muted()));
+                    ListItem::new(Line::from(spans))
                 }
             })
             .collect();
@@ -6066,7 +6365,122 @@ fn copy_to_clipboard(text: &str) -> &'static str {
     "OSC52"
 }
 
-fn paste_image_from_clipboard() -> Option<(&'static str, Vec<u8>)> {
+fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn unescape_shell_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn parse_single_image_path_token(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let decoded = if let Some(rest) = trimmed.strip_prefix("file://") {
+        percent_decode(rest)
+    } else if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        unescape_shell_path(trimmed)
+    };
+    let expanded = if let Some(rest) = decoded.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            PathBuf::from(home).join(rest)
+        } else {
+            PathBuf::from(&decoded)
+        }
+    } else {
+        PathBuf::from(&decoded)
+    };
+    if image_mime_for_path(&expanded).is_some() && expanded.is_file() {
+        Some(expanded)
+    } else {
+        None
+    }
+}
+
+fn extract_pasted_image_paths(text: &str) -> Option<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let p = parse_single_image_path_token(trimmed)?;
+        paths.push(p);
+    }
+    if paths.is_empty() {
+        None
+    } else {
+        Some(paths)
+    }
+}
+
+fn load_clipboard_images_from_uri_list(raw: &str, max_bytes: usize) -> Vec<(String, &'static str, Vec<u8>)> {
+    let mut out = Vec::new();
+    if let Some(paths) = extract_pasted_image_paths(raw) {
+        for p in paths {
+            if let Some(mime) = image_mime_for_path(&p) {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if !bytes.is_empty() && bytes.len() <= max_bytes {
+                        let name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        out.push((name, mime, bytes));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn paste_images_from_clipboard() -> Vec<(String, &'static str, Vec<u8>)> {
     use std::process::{Command, Stdio};
 
     const MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -6091,7 +6505,22 @@ fn paste_image_from_clipboard() -> Option<(&'static str, Vec<u8>)> {
                             && !img.stdout.is_empty()
                             && img.stdout.len() <= MAX_BYTES
                         {
-                            return Some((mime, img.stdout));
+                            return vec![("pasted".to_string(), mime, img.stdout)];
+                        }
+                    }
+                }
+            }
+            if list.lines().any(|l| l.trim() == "text/uri-list") {
+                if let Ok(uris) = Command::new("wl-paste")
+                    .args(["--type", "text/uri-list"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    if uris.status.success() {
+                        let raw = String::from_utf8_lossy(&uris.stdout);
+                        let imgs = load_clipboard_images_from_uri_list(&raw, MAX_BYTES);
+                        if !imgs.is_empty() {
+                            return imgs;
                         }
                     }
                 }
@@ -6118,7 +6547,22 @@ fn paste_image_from_clipboard() -> Option<(&'static str, Vec<u8>)> {
                             && !img.stdout.is_empty()
                             && img.stdout.len() <= MAX_BYTES
                         {
-                            return Some((mime, img.stdout));
+                            return vec![("pasted".to_string(), mime, img.stdout)];
+                        }
+                    }
+                }
+            }
+            if list.lines().any(|l| l.trim() == "text/uri-list") {
+                if let Ok(uris) = Command::new("xclip")
+                    .args(["-selection", "clipboard", "-t", "text/uri-list", "-o"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    if uris.status.success() {
+                        let raw = String::from_utf8_lossy(&uris.stdout);
+                        let imgs = load_clipboard_images_from_uri_list(&raw, MAX_BYTES);
+                        if !imgs.is_empty() {
+                            return imgs;
                         }
                     }
                 }
@@ -6126,7 +6570,7 @@ fn paste_image_from_clipboard() -> Option<(&'static str, Vec<u8>)> {
         }
     }
 
-    None
+    Vec::new()
 }
 
 fn paste_text_from_clipboard() -> Option<String> {
@@ -6567,5 +7011,407 @@ fn char_col_width(ch: char) -> usize {
         1
     } else {
         2
+    }
+}
+
+fn clip_to_col_width(text: &str, max_w: usize) -> (String, usize) {
+    let mut col_w = 0usize;
+    let mut clipped = String::new();
+    let mut truncated = false;
+    for ch in text.chars() {
+        let cw = char_col_width(ch);
+        if col_w + cw > max_w {
+            truncated = true;
+            break;
+        }
+        clipped.push(ch);
+        col_w += cw;
+    }
+    if truncated && !clipped.is_empty() {
+        if let Some(last) = clipped.pop() {
+            col_w = col_w.saturating_sub(char_col_width(last));
+        }
+        clipped.push('…');
+        col_w += 1;
+    }
+    (clipped, col_w)
+}
+
+fn tool_display_label(name: &str) -> &str {
+    match name {
+        "shell" => "Shell",
+        "read_file" => "Read",
+        "write_file" => "Write",
+        "edit_file" => "Edit",
+        "multi_edit" => "Multi Edit",
+        "search_files" => "Search",
+        "list_dir" => "List Dir",
+        "outline_file" => "Outline",
+        "web_search" => "Web Search",
+        "web_fetch" => "Web Fetch",
+        "load_tools" => "Load",
+        "browser_open" => "Browser Open",
+        "browser_click" => "Browser Click",
+        "browser_type" => "Browser Type",
+        "browser_eval" => "Browser Eval",
+        "ask_user" => "Question",
+        other => other,
+    }
+}
+
+/// Find the byte index right after `"key" : ` in a (possibly truncated) JSON object.
+fn find_partial_json_value_start<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let mut search = json;
+    while let Some(pos) = search.find(&needle) {
+        let after_key = &search[pos + needle.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            return Some(after_colon.trim_start());
+        }
+        search = after_key;
+    }
+    None
+}
+
+/// Decode a JSON string literal starting after its opening `"`, tolerating truncation.
+fn decode_partial_json_str(rest: &str) -> String {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('b') => out.push('\u{0008}'),
+                Some('f') => out.push('\u{000C}'),
+                Some('u') => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some(h) = chars.next() {
+                            hex.push(h);
+                        } else {
+                            return out;
+                        }
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        }
+                    }
+                }
+                None => break,
+                Some(other) => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn extract_partial_json_string(json: &str, key: &str) -> Option<String> {
+    let val = find_partial_json_value_start(json, key)?;
+    let rest = val.strip_prefix('"')?;
+    Some(decode_partial_json_str(rest))
+}
+
+fn extract_partial_json_u64(json: &str, key: &str) -> Option<u64> {
+    let val = find_partial_json_value_start(json, key)?;
+    let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn extract_partial_json_string_array(json: &str, key: &str) -> Vec<String> {
+    let Some(val) = find_partial_json_value_start(json, key) else {
+        return Vec::new();
+    };
+    let Some(mut rest) = val.strip_prefix('[') else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with(']') || rest.is_empty() {
+            break;
+        }
+        if let Some(after_q) = rest.strip_prefix('"') {
+            items.push(decode_partial_json_str(after_q));
+            // Advance past closing quote if present
+            let mut escaped = false;
+            let mut end_idx = after_q.len();
+            for (i, c) in after_q.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    end_idx = i + 1;
+                    break;
+                }
+            }
+            rest = after_q[end_idx..].trim_start();
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                rest = after_comma;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    items
+}
+
+/// Format streaming (possibly incomplete) tool-call JSON arguments into
+/// `(header_line, optional_multiline_body)` without exposing raw JSON syntax.
+fn format_partial_tool_preview(name: &str, partial: &str) -> (String, Option<String>) {
+    let trimmed = partial.trim();
+    if trimmed.is_empty() || trimmed == "{" {
+        return (String::new(), None);
+    }
+
+    let split_header_body = |prefix: &str, text: String| -> (String, Option<String>) {
+        if let Some((first, rest)) = text.split_once('\n') {
+            let body = if rest.trim().is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            (format!("{prefix}{first}"), body)
+        } else {
+            (format!("{prefix}{text}"), None)
+        }
+    };
+
+    match name {
+        "shell" => {
+            if let Some(cmd) = extract_partial_json_string(trimmed, "command") {
+                split_header_body("$ ", cmd)
+            } else {
+                (String::new(), None)
+            }
+        }
+        "read_file" | "outline_file" | "list_dir" => {
+            if let Some(path) = extract_partial_json_string(trimmed, "path") {
+                let start = extract_partial_json_u64(trimmed, "start_line");
+                let end = extract_partial_json_u64(trimmed, "end_line");
+                let label = match (start, end) {
+                    (Some(a), Some(b)) => format!("{path} (L{a}–{b})"),
+                    (Some(a), None) => format!("{path} (L{a}+)"),
+                    _ => path,
+                };
+                (label, None)
+            } else {
+                (String::new(), None)
+            }
+        }
+        "write_file" => {
+            let path = extract_partial_json_string(trimmed, "path").unwrap_or_default();
+            let body = extract_partial_json_string(trimmed, "content")
+                .filter(|c| !c.is_empty())
+                .or_else(|| {
+                    // For >1200B streaming writes, `path` and `"content":"` have scrolled off.
+                    if path.is_empty() && !trimmed.starts_with('{') {
+                        let decoded = decode_partial_json_str(trimmed);
+                        if decoded.trim().is_empty() {
+                            None
+                        } else {
+                            Some(decoded)
+                        }
+                    } else {
+                        None
+                    }
+                });
+            (path, body)
+        }
+        "edit_file" | "multi_edit" => {
+            let path = extract_partial_json_string(trimmed, "path")
+                .map(|p| format!("patch {p}"))
+                .unwrap_or_default();
+            let body = extract_partial_json_string(trimmed, "new_string")
+                .or_else(|| extract_partial_json_string(trimmed, "new_text"))
+                .or_else(|| extract_partial_json_string(trimmed, "replacement"))
+                .filter(|b| !b.is_empty());
+            (path, body)
+        }
+        "search_files" => {
+            let query = extract_partial_json_string(trimmed, "query").unwrap_or_default();
+            let path = extract_partial_json_string(trimmed, "path").unwrap_or_default();
+            if query.is_empty() {
+                (path, None)
+            } else if path.is_empty() {
+                (format!("\"{query}\""), None)
+            } else {
+                (format!("\"{query}\" in {path}"), None)
+            }
+        }
+        "web_search" => {
+            if let Some(q) = extract_partial_json_string(trimmed, "query") {
+                (format!("\"{q}\""), None)
+            } else {
+                (String::new(), None)
+            }
+        }
+        "web_fetch" | "browser_open" => (
+            extract_partial_json_string(trimmed, "url").unwrap_or_default(),
+            None,
+        ),
+        "browser_click" => (
+            extract_partial_json_string(trimmed, "selector")
+                .map(|s| format!("click {s}"))
+                .unwrap_or_default(),
+            None,
+        ),
+        "browser_type" => {
+            let text = extract_partial_json_string(trimmed, "text").unwrap_or_default();
+            let sel = extract_partial_json_string(trimmed, "selector").unwrap_or_default();
+            match (text.is_empty(), sel.is_empty()) {
+                (false, false) => (format!("type \"{text}\" → {sel}"), None),
+                (false, true) => (format!("type \"{text}\""), None),
+                (true, false) => (format!("type → {sel}"), None),
+                (true, true) => (String::new(), None),
+            }
+        }
+        "browser_eval" => {
+            if let Some(js) = extract_partial_json_string(trimmed, "js") {
+                split_header_body("", js)
+            } else {
+                (String::new(), None)
+            }
+        }
+        "load_tools" => {
+            let names = extract_partial_json_string_array(trimmed, "names");
+            (names.join(", "), None)
+        }
+        _ => {
+            // Best-effort: pull the first string value without showing raw JSON braces/keys.
+            if let Some(colon) = trimmed.find(':') {
+                let after = trimmed[colon + 1..].trim_start();
+                if let Some(rest) = after.strip_prefix('"') {
+                    let val = decode_partial_json_str(rest);
+                    return split_header_body("", val);
+                }
+            }
+            (String::new(), None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_shell_command_hides_raw_json() {
+        let raw = r#"{"command":"head -30 src/app/api/admin/overview/route.ts; echo ===; head -2"#;
+        let (header, body) = format_partial_tool_preview("shell", raw);
+        assert_eq!(
+            header,
+            "$ head -30 src/app/api/admin/overview/route.ts; echo ===; head -2"
+        );
+        assert!(body.is_none());
+    }
+
+    #[test]
+    fn partial_shell_multiline_splits_header_and_body() {
+        let raw = r#"{"command":"echo line1\necho line2\necho line3"#;
+        let (header, body) = format_partial_tool_preview("shell", raw);
+        assert_eq!(header, "$ echo line1");
+        assert_eq!(body.as_deref(), Some("echo line2\necho line3"));
+    }
+
+    #[test]
+    fn partial_read_file_with_line_range() {
+        let raw = r#"{"path":"src/main.rs","start_line":10,"end_line":40"#;
+        let (header, body) = format_partial_tool_preview("read_file", raw);
+        assert_eq!(header, "src/main.rs (L10–40)");
+        assert!(body.is_none());
+    }
+
+    #[test]
+    fn partial_write_file_extracts_path_and_content() {
+        let raw = r#"{"path":"foo.rs","content":"fn main() {\n    println!(\"hi\");"#;
+        let (header, body) = format_partial_tool_preview("write_file", raw);
+        assert_eq!(header, "foo.rs");
+        assert_eq!(body.as_deref(), Some("fn main() {\n    println!(\"hi\");"));
+    }
+
+    #[test]
+    fn partial_load_tools_array() {
+        let raw = r#"{"names":["edit_file","search_files"#;
+        let (header, body) = format_partial_tool_preview("load_tools", raw);
+        assert_eq!(header, "edit_file, search_files");
+        assert!(body.is_none());
+    }
+
+    #[test]
+    fn handle_paste_normalizes_newlines_without_submitting() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_evt_tx, evt_rx) = mpsc::unbounded_channel();
+        let cfg = Config::default();
+        let mut app = App::new(
+            PathBuf::from("."),
+            &cfg,
+            "test-session".into(),
+            Vec::new(),
+            false,
+            cmd_tx,
+            evt_rx,
+        );
+        app.setup = None;
+        app.handle_paste("line 1\r\nline 2\rline 3\nline 4");
+        assert_eq!(app.input, "line 1\nline 2\nline 3\nline 4");
+        assert_eq!(app.cursor_pos, app.input.len());
+        assert!(cmd_rx.try_recv().is_err(), "paste must not submit any command");
+    }
+
+    #[test]
+    fn percent_decode_handles_spaces() {
+        assert_eq!(
+            percent_decode("/home/user/Screenshot%20From%202026.png"),
+            "/home/user/Screenshot From 2026.png"
+        );
+    }
+
+    #[test]
+    fn handle_paste_attaches_existing_image_uri_to_pending_images() {
+        let dir = std::env::temp_dir().join("fastness_paste_img_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let img_path = dir.join("test image.png");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_evt_tx, evt_rx) = mpsc::unbounded_channel();
+        let cfg = Config::default();
+        let mut app = App::new(
+            PathBuf::from("."),
+            &cfg,
+            "test-session".into(),
+            Vec::new(),
+            false,
+            cmd_tx,
+            evt_rx,
+        );
+        app.setup = None;
+        let uri = format!("file://{}", img_path.to_string_lossy().replace(' ', "%20"));
+        app.handle_paste(&uri);
+
+        assert!(app.input.is_empty(), "image URI should attach, not paste as text");
+        assert_eq!(app.pending_images.len(), 1);
+        assert!(app.pending_images[0].0.contains("test image.png"));
+        assert!(app.pending_images[0].1.starts_with("data:image/png;base64,"));
+        assert!(cmd_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_file(&img_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

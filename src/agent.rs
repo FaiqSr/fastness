@@ -1,4 +1,4 @@
-use crate::config::{Config, McpServerConfig, ProviderConfig};
+use crate::config::{Config, McpServerConfig, ModeConfig, ProviderConfig};
 use crate::context::{
     build_system_prompt, compute_token_breakdown, detect_project_rules_pointer, short_preview,
     spill_or_truncate,
@@ -43,6 +43,7 @@ pub struct AgentRuntime {
     pub turn_number: usize,
     pub auto_mode: bool,
     pub plan_mode: bool,
+    pub active_mode: Option<String>,
     pub session_allowed: HashSet<String>,
     pub pending_steer: VecDeque<String>,
     pub last_prompt_tokens: Option<usize>,
@@ -197,6 +198,15 @@ fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
+fn resolve_path_with_tilde(cwd: &std::path::Path, raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    crate::tools::resolve_path(cwd, raw)
+}
+
 fn load_image_data_url(path: &std::path::Path, mime: &str) -> Result<(String, usize)> {
     const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
     let meta = std::fs::metadata(path)?;
@@ -273,6 +283,7 @@ impl AgentRuntime {
             turn_number: 0,
             auto_mode,
             plan_mode: false,
+            active_mode: None,
             session_allowed: HashSet::new(),
             pending_steer: VecDeque::new(),
             last_prompt_tokens: None,
@@ -347,8 +358,9 @@ impl AgentRuntime {
                     self.handle_slash(&raw).await;
                 }
                 UiCommand::TogglePlanMode => {
+                    self.active_mode = None;
                     self.plan_mode = !self.plan_mode;
-                    let _ = self.tx.send(AgentEvent::PlanModeChanged(self.plan_mode));
+                    self.emit_mode_changed();
                 }
                 UiCommand::LoadSession(id) => match SessionStore::open_existing(&id) {
                     Ok((store, msgs)) => {
@@ -881,38 +893,42 @@ impl AgentRuntime {
     fn expand_file_mentions(&self, text: &str) -> (String, Vec<String>) {
         let mut attachments = Vec::new();
         let mut images = Vec::new();
-        for token in text.split_whitespace() {
-            if let Some(raw) = token.strip_prefix('@') {
-                let clean = raw.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']'));
-                if clean.is_empty() {
+        let mut seen_paths = std::collections::HashSet::new();
+        for (clean, has_at) in extract_file_mention_candidates(text) {
+            let expanded_path = resolve_path_with_tilde(&self.cwd, &clean);
+            if !expanded_path.is_file() {
+                continue;
+            }
+            let dedup_key = expanded_path
+                .canonicalize()
+                .unwrap_or_else(|_| expanded_path.clone());
+            if let Some(mime) = image_mime_for_path(&expanded_path) {
+                if !seen_paths.insert(dedup_key) {
                     continue;
                 }
-                let p = crate::tools::resolve_path(&self.cwd, clean);
-                if p.is_file() {
-                    if let Some(mime) = image_mime_for_path(&p) {
-                        match load_image_data_url(&p, mime) {
-                            Ok((url, bytes_len)) => {
-                                images.push(url);
-                                let _ = self.tx.send(AgentEvent::SystemNotice(format!(
-                                    "Attached image: {clean} ({} KB)",
-                                    (bytes_len + 1023) / 1024
-                                )));
-                            }
-                            Err(e) => {
-                                let _ = self.tx.send(AgentEvent::Error(format!(
-                                    "Failed attaching image {clean}: {e}"
-                                )));
-                            }
-                        }
-                    } else if let Ok(content) = std::fs::read_to_string(&p) {
-                        let (compact, _) = spill_or_truncate(
-                            &content,
-                            3000,
-                            &self.session.id,
-                            &format!("mention_{}", clean.replace('/', "_")),
-                        );
-                        attachments.push(format!("<file path=\"{clean}\">\n{compact}\n</file>"));
+                match load_image_data_url(&expanded_path, mime) {
+                    Ok((url, bytes_len)) => {
+                        images.push(url);
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Attached image: {clean} ({} KB)",
+                            (bytes_len + 1023) / 1024
+                        )));
                     }
+                    Err(e) => {
+                        let _ = self.tx.send(AgentEvent::Error(format!(
+                            "Failed attaching image {clean}: {e}"
+                        )));
+                    }
+                }
+            } else if has_at && seen_paths.insert(dedup_key) {
+                if let Ok(content) = std::fs::read_to_string(&expanded_path) {
+                    let (compact, _) = spill_or_truncate(
+                        &content,
+                        3000,
+                        &self.session.id,
+                        &format!("mention_{}", clean.replace('/', "_")),
+                    );
+                    attachments.push(format!("<file path=\"{clean}\">\n{compact}\n</file>"));
                 }
             }
         }
@@ -971,17 +987,45 @@ impl AgentRuntime {
         for _step in 0..max_steps {
             let idx = self.registry.lazy_index_line(&self.skills);
             let sys_prompt = build_system_prompt(&idx, self.rules_pointer.as_deref());
-            // Keep system prompt static so switching PLAN <-> BUILD does not invalidate prompt cache.
-            let plan_msgs;
-            let outgoing: &[Message] = if self.plan_mode {
+            // Keep system prompt static so switching modes does not invalidate prompt cache.
+            let mode_msgs;
+            let outgoing: &[Message] = if let Some(ref mode_name) = self.active_mode {
+                if let Some(mode) = self.cfg.modes.get(mode_name) {
+                    let mut m = self.history.clone();
+                    let mut note = format!("[{} mode active", mode_name.to_uppercase());
+                    if mode.read_only {
+                        let plan_dir = Config::artifacts_dir().join(&self.session.id);
+                        note.push_str(&format!(
+                            ": read-only — do NOT modify project files or run mutating commands; artifacts dir {} is allowed; switch back via /agents build or Shift+Tab",
+                            plan_dir.display()
+                        ));
+                    }
+                    note.push(']');
+                    if !mode.prompt.trim().is_empty() {
+                        note.push('\n');
+                        note.push_str(mode.prompt.trim());
+                    }
+                    if !mode.block_tools.is_empty() {
+                        note.push_str(&format!(
+                            "\nBlocked tools in this mode: {}",
+                            mode.block_tools.join(", ")
+                        ));
+                    }
+                    m.push(Message::user(note));
+                    mode_msgs = m;
+                    &mode_msgs
+                } else {
+                    &self.history
+                }
+            } else if self.plan_mode {
                 let plan_dir = Config::artifacts_dir().join(&self.session.id);
                 let mut m = self.history.clone();
                 m.push(Message::user(format!(
                     "[PLAN mode active: read-only. Do NOT modify project files or run mutating commands; if asked, say you are in Plan mode and Shift+Tab switches to Build. You MAY save plan markdown via write_file to: {}/plan.md]",
                     plan_dir.display()
                 )));
-                plan_msgs = m;
-                &plan_msgs
+                mode_msgs = m;
+                &mode_msgs
             } else {
                 &self.history
             };
@@ -1028,8 +1072,9 @@ impl AgentRuntime {
                                     ));
                                 }
                                 UiCommand::TogglePlanMode => {
+                                    self.active_mode = None;
                                     self.plan_mode = !self.plan_mode;
-                                    let _ = self.tx.send(AgentEvent::PlanModeChanged(self.plan_mode));
+                                    self.emit_mode_changed();
                                 }
                                 UiCommand::ListArtifacts => {
                                     let dir = Config::artifacts_dir().join(&self.session.id);
@@ -1304,6 +1349,7 @@ impl AgentRuntime {
                 return Ok(());
             }
 
+            let mut pending_tool_images: Vec<(String, String)> = Vec::new();
             for tc in stream_res.tool_calls {
                 let name = tc.function.name.clone();
                 let args: Value = serde_json::from_str(&tc.function.arguments)
@@ -1322,8 +1368,36 @@ impl AgentRuntime {
                 } else {
                     None
                 };
-                let (status, result_text, spilled_path) =
-                    self.execute_tool(&tc.id, &name, &args).await;
+                let (status, result_text, spilled_path) = if name == "read_file" {
+                    if let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) {
+                        let p = resolve_path_with_tilde(&self.cwd, raw_path);
+                        if let Some(mime) = image_mime_for_path(&p) {
+                            match load_image_data_url(&p, mime) {
+                                Ok((url, bytes_len)) => {
+                                    let kb = (bytes_len + 1023) / 1024;
+                                    let label = p.display().to_string();
+                                    pending_tool_images.push((label.clone(), url));
+                                    (
+                                        ToolCardStatus::Done,
+                                        format!("Loaded image {label} ({kb} KB, {mime}) for visual inspection."),
+                                        None,
+                                    )
+                                }
+                                Err(e) => (
+                                    ToolCardStatus::Error,
+                                    format!("Error loading image {}: {e}", p.display()),
+                                    None,
+                                ),
+                            }
+                        } else {
+                            self.execute_tool(&tc.id, &name, &args).await
+                        }
+                    } else {
+                        self.execute_tool(&tc.id, &name, &args).await
+                    }
+                } else {
+                    self.execute_tool(&tc.id, &name, &args).await
+                };
                 let elapsed_ms = started.elapsed().as_millis() as u64;
 
                 let card_body = match (&status, pre_diff) {
@@ -1345,6 +1419,20 @@ impl AgentRuntime {
                 let tool_msg = Message::tool(tc.id, name, result_text);
                 let _ = self.session.append(&tool_msg);
                 self.history.push(tool_msg);
+                self.emit_context_update();
+            }
+
+            if !pending_tool_images.is_empty() {
+                let labels: Vec<String> =
+                    pending_tool_images.iter().map(|(l, _)| l.clone()).collect();
+                let urls: Vec<String> = pending_tool_images.into_iter().map(|(_, u)| u).collect();
+                let mut img_msg = Message::user(format!(
+                    "[Image(s) loaded via read_file: {}]",
+                    labels.join(", ")
+                ));
+                img_msg.images = urls;
+                let _ = self.session.append(&img_msg);
+                self.history.push(img_msg);
                 self.emit_context_update();
             }
 
@@ -1437,8 +1525,31 @@ impl AgentRuntime {
                 .map(|p| crate::tools::resolve_path(&self.cwd, p).starts_with(Config::artifacts_dir()))
                 .unwrap_or(false);
 
-        // Hard-block any mutating action while in PLAN mode (artifacts dir still allowed)
-        if self.plan_mode {
+        // Enforce block_tools and read_only for active custom mode (or PLAN mode)
+        let active_custom_mode: Option<(String, ModeConfig)> = self
+            .active_mode
+            .as_deref()
+            .and_then(|n| self.cfg.modes.get(n).cloned().map(|m| (n.to_string(), m)));
+
+        if let Some((ref mode_name, ref mode)) = active_custom_mode {
+            if mode.block_tools.iter().any(|t| t == name) {
+                return (
+                    ToolCardStatus::Denied,
+                    format!(
+                        "Blocked: tool '{name}' is disabled in mode '{mode_name}'. Tell the user they can switch back via /agents build or Shift+Tab."
+                    ),
+                    None,
+                );
+            }
+        }
+
+        let is_read_only_mode = active_custom_mode
+            .as_ref()
+            .map(|(_, m)| m.read_only)
+            .unwrap_or(self.plan_mode);
+
+        // Hard-block any mutating action while in a read-only mode (artifacts dir still allowed)
+        if is_read_only_mode {
             let blocked_by_plan = (name == "write_file" && !is_artifact_write)
                 || name == "edit_file"
                 || name == "multi_edit"
@@ -1446,15 +1557,21 @@ impl AgentRuntime {
                 || name == "shell_bg"
                 || (name == "shell" && !is_readonly_shell);
             if blocked_by_plan {
+                let mode_label = active_custom_mode
+                    .as_ref()
+                    .map(|(n, _)| n.to_uppercase())
+                    .unwrap_or_else(|| "PLAN".to_string());
                 let msg = if name == "write_file" {
                     let plan_dir = Config::artifacts_dir().join(&self.session.id);
                     format!(
-                        "Blocked: currently in PLAN mode (read-only). Only writing plan files under {}/ (e.g. {}/plan.md) is allowed. Tell the user in their language that you are still in Plan mode and cannot modify project files; they can press Shift+Tab to switch to Build mode.",
+                        "Blocked: currently in {mode_label} mode (read-only). Only writing plan files under {}/ (e.g. {}/plan.md) is allowed. Tell the user in their language that you are still in {mode_label} mode and cannot modify project files; they can press Shift+Tab or run /agents build to switch to Build mode.",
                         plan_dir.display(),
                         plan_dir.display()
                     )
                 } else {
-                    "Blocked: currently in PLAN mode (read-only). Tell the user in their language that you are still in Plan mode and cannot modify anything; they can press Shift+Tab to switch to Build mode.".to_string()
+                    format!(
+                        "Blocked: currently in {mode_label} mode (read-only). Tell the user in their language that you are still in {mode_label} mode and cannot modify anything; they can press Shift+Tab or run /agents build to switch to Build mode."
+                    )
                 };
                 return (ToolCardStatus::Denied, msg, None);
             }
@@ -1752,6 +1869,9 @@ impl AgentRuntime {
 
         match raw_result {
             Ok((text, ok)) => {
+                if ok {
+                    self.maybe_reload_modes_after_edit(name, args);
+                }
                 let (compact, spilled) = spill_or_truncate(
                     &text,
                     self.cfg.spill_threshold_chars,
@@ -1769,6 +1889,254 @@ impl AgentRuntime {
                 )
             }
             Err(e) => (ToolCardStatus::Error, format!("Error: {e}"), None),
+        }
+    }
+
+    fn emit_mode_changed(&self) {
+        let _ = self.tx.send(AgentEvent::PlanModeChanged(self.plan_mode));
+        let (name, color) = if let Some(ref custom) = self.active_mode {
+            let color = self.cfg.modes.get(custom).and_then(|m| m.color.clone());
+            (custom.clone(), color)
+        } else if self.plan_mode {
+            ("plan".to_string(), Some("reasoning".to_string()))
+        } else {
+            ("build".to_string(), Some("accent".to_string()))
+        };
+        let _ = self.tx.send(AgentEvent::ModeChanged { name, color });
+    }
+
+    fn maybe_reload_modes_after_edit(&mut self, tool_name: &str, args: &Value) {
+        let cfg_path = Config::default_config_path();
+        let touched = match tool_name {
+            "write_file" | "edit_file" => args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|p| crate::tools::resolve_path(&self.cwd, p) == cfg_path)
+                .unwrap_or(false),
+            "multi_edit" => args
+                .get("edits")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter().any(|it| {
+                        it.get("path")
+                            .and_then(|v| v.as_str())
+                            .map(|p| crate::tools::resolve_path(&self.cwd, p) == cfg_path)
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !touched {
+            return;
+        }
+        match Config::reload_modes_from_path(&cfg_path) {
+            Ok(modes) => {
+                if modes.len() != self.cfg.modes.len()
+                    || modes.keys().ne(self.cfg.modes.keys())
+                {
+                    let names: Vec<String> = modes.keys().cloned().collect();
+                    self.cfg.modes = modes;
+                    let summary = if names.is_empty() {
+                        "Reloaded config.toml (no custom modes).".to_string()
+                    } else {
+                        format!(
+                            "Reloaded custom modes from config.toml: {} (switch via /agents <name>)",
+                            names.join(", ")
+                        )
+                    };
+                    let _ = self.tx.send(AgentEvent::SystemNotice(summary));
+                } else {
+                    self.cfg.modes = modes;
+                }
+            }
+            Err(e) => {
+                let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                    "Note: could not reload custom modes from config.toml: {e}"
+                )));
+            }
+        }
+    }
+
+    async fn handle_agents_command(&mut self, arg: &[&str]) {
+        let sub = arg.first().copied().unwrap_or("");
+        match sub {
+            "" | "list" => {
+                let active = if let Some(ref m) = self.active_mode {
+                    m.as_str()
+                } else if self.plan_mode {
+                    "plan"
+                } else {
+                    "build"
+                };
+                let mut lines = vec!["Modes:".to_string()];
+                let mark_build = if active == "build" { "●" } else { "○" };
+                let mark_plan = if active == "plan" { "●" } else { "○" };
+                lines.push(format!("{mark_build} {:<16} [rw] Default build & edit mode", "build"));
+                lines.push(format!("{mark_plan} {:<16} [ro] Read-only planning mode (artifacts allowed)", "plan"));
+                for (name, cfg) in &self.cfg.modes {
+                    let mark = if active == name { "●" } else { "○" };
+                    let access = if cfg.read_only { "ro" } else { "rw" };
+                    let desc = if cfg.description.trim().is_empty() {
+                        "(custom mode)"
+                    } else {
+                        cfg.description.trim()
+                    };
+                    let mut extra = Vec::new();
+                    if !cfg.preload_tools.is_empty() {
+                        extra.push(format!("preload:{}", cfg.preload_tools.join(",")));
+                    }
+                    if !cfg.block_tools.is_empty() {
+                        extra.push(format!("block:{}", cfg.block_tools.join(",")));
+                    }
+                    if let Some(ref c) = cfg.color {
+                        extra.push(format!("color:{c}"));
+                    }
+                    let suffix = if extra.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", extra.join(" | "))
+                    };
+                    lines.push(format!("{mark} {:<16} [{access}] {desc}{suffix}", name));
+                }
+                lines.push(String::new());
+                lines.push("Usage: /agents <name> | /agents new [desc] | /agents delete <name> | /agents reload".into());
+                let _ = self.tx.send(AgentEvent::SystemNotice(lines.join("\n")));
+            }
+            "new" | "create" => {
+                let desc = arg[1..].join(" ");
+                let cfg_path = Config::default_config_path();
+                let existing: Vec<String> = self.cfg.modes.keys().cloned().collect();
+                let existing_str = if existing.is_empty() {
+                    "none".to_string()
+                } else {
+                    existing.join(", ")
+                };
+                let user_idea = if desc.trim().is_empty() {
+                    "The user wants to design a new custom mode collaboratively. Ask them what the mode should do first.".to_string()
+                } else {
+                    format!("User's initial idea: {desc}")
+                };
+                let prompt = format!(
+                    "Help the user design and create a new custom fastness mode.\n\
+                     {user_idea}\n\n\
+                     Rules:\n\
+                     - Chat concisely in the user's language (use `ask_user` if helpful) to confirm these fields:\n\
+                       1. `name` (lowercase slug, not `build`/`plan`; existing custom modes: {existing_str})\n\
+                       2. `description` (short summary)\n\
+                       3. `prompt` (ephemeral instructions active while in this mode)\n\
+                       4. `read_only` (true = blocks project edits/mutating shell like PLAN mode; false = rw)\n\
+                       5. `preload_tools` (optional list of lazy tools to auto-load when entering the mode)\n\
+                       6. `block_tools` (optional list of tools to disable in this mode)\n\
+                       7. `color` (badge color: `accent`, `reasoning`, `ok`, `warn`, `danger`, `cyan`, `magenta`)\n\
+                     - Once confirmed by the user, save the mode under `[modes.<name>]` in `{}`.\n\
+                       Use `read_file` first if the config exists and `edit_file` (or `write_file` if it doesn't exist) so you preserve all existing config settings.\n\
+                     - After saving, fastness auto-reloads modes from config.toml; remind the user they can switch with `/agents <name>`.\n\
+                     - If currently in a read-only mode (like PLAN), chat to finalize the design first, then tell the user to switch to Build (Shift+Tab) to save it.",
+                    cfg_path.display()
+                );
+                if let Err(e) = self.handle_user_turn(prompt).await {
+                    let _ = self.tx.send(AgentEvent::Error(e.to_string()));
+                }
+                let _ = self.tx.send(AgentEvent::TurnFinished);
+            }
+            "delete" | "rm" | "remove" => {
+                let Some(name) = arg.get(1).copied() else {
+                    let _ = self.tx.send(AgentEvent::SystemNotice(
+                        "Usage: /agents delete <mode-name>".into(),
+                    ));
+                    return;
+                };
+                if name == "build" || name == "plan" {
+                    let _ = self.tx.send(AgentEvent::Error(
+                        format!("Cannot delete built-in mode '{name}'."),
+                    ));
+                    return;
+                }
+                if self.cfg.modes.remove(name).is_none() {
+                    let _ = self.tx.send(AgentEvent::Error(format!(
+                        "Mode '{name}' not found. Run /agents to list modes."
+                    )));
+                    return;
+                }
+                let cfg_path = Config::default_config_path();
+                if let Err(e) = self.cfg.save_to(&cfg_path) {
+                    let _ = self.tx.send(AgentEvent::Error(format!("Failed saving config: {e}")));
+                    return;
+                }
+                if self.active_mode.as_deref() == Some(name) {
+                    self.active_mode = None;
+                    self.plan_mode = false;
+                    self.emit_mode_changed();
+                }
+                let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                    "Deleted mode '{name}' and saved {}.",
+                    cfg_path.display()
+                )));
+            }
+            "reload" => {
+                let cfg_path = Config::default_config_path();
+                match Config::reload_modes_from_path(&cfg_path) {
+                    Ok(modes) => {
+                        let count = modes.len();
+                        self.cfg.modes = modes;
+                        if let Some(ref cur) = self.active_mode {
+                            if !self.cfg.modes.contains_key(cur) {
+                                self.active_mode = None;
+                                self.plan_mode = false;
+                                self.emit_mode_changed();
+                            }
+                        }
+                        let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                            "Reloaded {count} custom mode(s) from {}.",
+                            cfg_path.display()
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = self.tx.send(AgentEvent::Error(format!("reload failed: {e}")));
+                    }
+                }
+            }
+            target_mode => {
+                let lower = target_mode.to_lowercase();
+                if lower == "build" {
+                    self.active_mode = None;
+                    self.plan_mode = false;
+                    self.emit_mode_changed();
+                    let _ = self.tx.send(AgentEvent::SystemNotice("Switched to mode: build".into()));
+                } else if lower == "plan" {
+                    self.active_mode = None;
+                    self.plan_mode = true;
+                    self.emit_mode_changed();
+                    let _ = self.tx.send(AgentEvent::SystemNotice(
+                        "Switched to mode: plan (read-only)".into(),
+                    ));
+                } else if let Some(mode) = self.cfg.modes.get(target_mode).cloned() {
+                    self.active_mode = Some(target_mode.to_string());
+                    self.plan_mode = mode.read_only;
+                    let mut loaded_note = String::new();
+                    if !mode.preload_tools.is_empty() {
+                        let (loaded, missing) =
+                            self.registry.load(&mode.preload_tools, self.turn_number);
+                        self.emit_context_update();
+                        if !loaded.is_empty() {
+                            loaded_note.push_str(&format!(" | preloaded: {}", loaded.join(", ")));
+                        }
+                        if !missing.is_empty() {
+                            loaded_note.push_str(&format!(" | missing: {}", missing.join(", ")));
+                        }
+                    }
+                    self.emit_mode_changed();
+                    let access = if mode.read_only { "read-only" } else { "read-write" };
+                    let _ = self.tx.send(AgentEvent::SystemNotice(format!(
+                        "Switched to mode: {target_mode} ({access}){loaded_note}"
+                    )));
+                } else {
+                    let _ = self.tx.send(AgentEvent::Error(format!(
+                        "Unknown mode '{target_mode}'. Run /agents to list modes or /agents new to create one."
+                    )));
+                }
+            }
         }
     }
 
@@ -1879,6 +2247,7 @@ Commands:
   /unload <names>  Unload lazy tool(s) (or `all`)
   /skills          List discovered skills
   /use <skill>     Load a skill into context
+  /agents [cmd]    List/switch modes (`new`, `delete`, `reload`)
   /plan <task>     Create a plan artifact in temp (keeps repo clean)
   /artifact        Review artifacts (Open / Accept / Decline)
   /diff            Full-screen git diff viewer (0 LLM tokens)
@@ -2018,6 +2387,9 @@ Commands:
                         .tx
                         .send(AgentEvent::SystemNotice(format!("Unloaded: {:?}", unloaded)));
                 }
+            }
+            "/agents" => {
+                self.handle_agents_command(&arg).await;
             }
             "/plan" => {
                 let task = arg.join(" ");
@@ -2391,4 +2763,86 @@ fn format_tool_output_preview(text: &str, max_lines: usize, max_line_chars: usiz
         out.push(format!("… ({hidden} more lines)"));
     }
     out.join("\n")
+}
+
+fn extract_file_mention_candidates(text: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut has_at = false;
+        if c == '@' {
+            has_at = true;
+            chars.next();
+        }
+        let mut token = String::new();
+        match chars.peek().copied() {
+            Some(q @ ('"' | '\'')) => {
+                chars.next();
+                while let Some(ch) = chars.next() {
+                    if ch == q {
+                        break;
+                    }
+                    token.push(ch);
+                }
+            }
+            Some(_) => {
+                while let Some(&ch) = chars.peek() {
+                    if ch == '\\' {
+                        chars.next();
+                        if let Some(escaped) = chars.next() {
+                            token.push(escaped);
+                        }
+                    } else if ch.is_whitespace() {
+                        break;
+                    } else {
+                        token.push(ch);
+                        chars.next();
+                    }
+                }
+            }
+            None => {}
+        }
+        let clean = token.trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '?' | '!'));
+        if !clean.is_empty() {
+            out.push((clean.to_string(), has_at));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_candidates_handles_quoted_paths_with_spaces() {
+        let input = r#""/home/faiqsr/Pictures/Screenshots/Screenshot From 2026-12-31 03-56-27.png" itu gambar apa?"#;
+        let candidates = extract_file_mention_candidates(input);
+        assert_eq!(
+            candidates[0],
+            (
+                "/home/faiqsr/Pictures/Screenshots/Screenshot From 2026-12-31 03-56-27.png"
+                    .to_string(),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn extract_candidates_handles_at_quoted_and_escaped_paths() {
+        let input = r#"@"dir with spaces/a.png" /tmp/my\ photo.jpg @src/main.rs,"#;
+        let candidates = extract_file_mention_candidates(input);
+        assert_eq!(
+            candidates,
+            vec![
+                ("dir with spaces/a.png".to_string(), true),
+                ("/tmp/my photo.jpg".to_string(), false),
+                ("src/main.rs".to_string(), true),
+            ]
+        );
+    }
 }
