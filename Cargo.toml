@@ -1,6 +1,6 @@
 [package]
 name = "fastness"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Ultra-minimal initial context terminal agentic AI with lazy tools, web search, CDP browser, MCP, and ratatui TUI"
 
